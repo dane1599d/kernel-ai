@@ -59,7 +59,7 @@ pub fn check(cmdline: &str) -> Result<(), &'static str> {
     if !up {
         return Err("net-throughput: the network was not set up in time");
     }
-    let id = stream::connect(OWNER, server, port, true, None, None)
+    let id = stream::connect(OWNER, server, port, true, None, None, || false)
         .map_err(|_| "net-throughput: cannot connect to the blob server")?;
     let card = net::card_counts();
     let result = download(id);
@@ -95,7 +95,7 @@ pub fn check(cmdline: &str) -> Result<(), &'static str> {
 /// EVENT_IDX: without it every batch kicks, and the dry ring would pass
 /// without testing `avail_event` (#1633's review).
 fn ring_check(server: core::net::Ipv4Addr, port: u16) -> Result<(), &'static str> {
-    let id = stream::connect(OWNER, server, port, true, None, None)
+    let id = stream::connect(OWNER, server, port, true, None, None, || false)
         .map_err(|_| "net-throughput: cannot connect to the blob server again")?;
     let result = ring_download(id);
     // Whatever happened, every later poll refills again.

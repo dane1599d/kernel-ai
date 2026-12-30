@@ -154,9 +154,6 @@ pub(super) const CASES: &[TestCase] = &[
             "[netstream-a] after closing them, by NET_CLOSE or by the handle, 16 more opened",
             "[netstream-a] a third bulk stream of one process was Busy",
             "net-stream: streams echoed through the handle, kept to its port and to 16, and closed",
-            // Bug hunt #13: a closed stream holds its slot only until its
-            // close is done, or its deadline.
-            "net-stream: no closed stream outlasted its close deadline",
             // QEMU's virtio-net has MSI-X: frames wake the net thread (P5 plan 3.2).
             "net-stream: the card raised ",
             // G67: kicked only when the card asked to hear of the buffers.
@@ -182,6 +179,7 @@ pub(super) const CASES: &[TestCase] = &[
             "net-stream: past its day's bytes, a receive on an ended stream gave 0, not Permission",
             // H5-19: a connect skips a port a live stream holds.
             "net-stream: with the port counter come round to a live stream's port ",
+            "net-stream: two closed streams whose peer never closed held their slots until their deadline",
         ],
         ..case("net-stream", "test=net-stream")
     },
@@ -195,7 +193,6 @@ pub(super) const CASES: &[TestCase] = &[
             "net: card up, MAC ",
             ", polled; ",
             "net-stream: streams echoed through the handle, kept to its port and to 16, and closed",
-            "net-stream: no closed stream outlasted its close deadline",
             "net-stream: the card was polled, with no receive interrupts",
             "net-stream: the card was kicked for receive buffers under once in 8 frames",
             "net-stream: a process killed with 3 streams open left none",
@@ -204,6 +201,7 @@ pub(super) const CASES: &[TestCase] = &[
             "net-stream: an agent's NetDest past its day's bytes was refused a receive, a send and a connect, and counted nothing past its budget",
             "net-stream: past its day's bytes, a receive on an ended stream gave 0, not Permission",
             "net-stream: with the port counter come round to a live stream's port ",
+            "net-stream: two closed streams whose peer never closed held their slots until their deadline",
         ],
         ..case("net-stream-polled", "test=net-stream")
     },

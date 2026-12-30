@@ -316,7 +316,8 @@ fn connect(slot: usize, raw: u64, addr: u64, port: u64, flags: u64) -> Result<u6
         }
     }
     let bulk = flags & kabi::net::STREAM_BULK != 0;
-    let id = net::stream::connect(owner(slot), addr, port, bulk, meter, dest.grant)?;
+    let cancel = || crate::process::killed(slot) || crate::process::interrupt_pending(slot);
+    let id = net::stream::connect(owner(slot), addr, port, bulk, meter, dest.grant, cancel)?;
     let entry = captable::Entry {
         grant: dest.grant,
         ..captable::Entry::new(Kind::Stream, STREAM_RIGHTS, id)

@@ -20,14 +20,12 @@ pub const STREAM_BULK: u64 = 1 << 0;
 /// The most bytes one [`super::call::NET_SEND`] takes or one
 /// [`super::call::NET_RECV`] gives.
 pub const STREAM_MAX_CALL: usize = 8 * 1024;
-/// Streams one process may hold, and in all. A closed stream still counts
-/// until its close is done, at most [`STREAM_CLOSE_MS`] after
-/// [`super::call::NET_CLOSE`]: it keeps its buffers until then.
+/// Streams one process may hold, and in all. A closed one keeps its buffers,
+/// and so its slot, until its close is done.
 pub const STREAMS_PER_PROCESS: usize = 16;
 pub const STREAMS_MAX: usize = 32;
-/// The longest a closed stream may take to close: what it sent and its FIN
-/// go out, and the peer's FIN comes back, within this, or the kernel resets
-/// it.
+/// The longest a closed stream may take to send the rest and hear the peer's
+/// close; past it the kernel resets it.
 pub const STREAM_CLOSE_MS: u64 = 5_000;
 
 /// What [`super::call::NET_POLL`] reports and waits for.

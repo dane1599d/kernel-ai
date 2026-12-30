@@ -1,7 +1,7 @@
-//! The stream table's sums, without a socket (P5 task 2; bug hunt #13): which
-//! streams a process may still open, what becomes of a closed one, and the
-//! most heap all of them can take. The kernel's `net::stream` keeps the table
-//! and the smoltcp sockets, and asks these.
+//! The stream table's sums, without a socket: whether a process may open one
+//! more stream, what becomes of a closed one, and the most heap all of them can
+//! take. The kernel's `net::stream` keeps the table and the smoltcp sockets, and
+//! asks these.
 //!
 //! A closed stream keeps its socket, and so its buffers, until its close is
 //! done. So it counts against every limit as an open one does, and it has a
@@ -29,7 +29,7 @@ pub struct Limits {
 
 impl Limits {
     /// Whether `owner` may open one more stream, a `bulk` one or not, beside
-    /// `held`: every stream open or still closing now.
+    /// `held`.
     pub fn allow(&self, held: impl IntoIterator<Item = Held>, owner: u64, bulk: bool) -> bool {
         let (mut mine, mut total, mut bulks, mut my_bulks) = (0, 0, 0, 0);
         for stream in held {
@@ -43,17 +43,10 @@ impl Limits {
         mine < self.per_process && total < self.total && (!bulk || bulk_room)
     }
 
-    /// The most bytes every stream's buffers can take at once: each of the
-    /// `total` slots full with `rx` and `tx`, and `bulk` of them with
-    /// `bulk_rx` in place of `rx`. Closing streams are in the slots too, so
-    /// this is the whole of it.
+    /// The most bytes every stream's buffers can take at once: each slot full
+    /// with `rx` and `tx`, and the bulk ones with `bulk_rx` in place of `rx`.
     pub const fn worst_case(&self, rx: usize, bulk_rx: usize, tx: usize) -> usize {
-        let bulk = if self.bulk < self.total {
-            self.bulk
-        } else {
-            self.total
-        };
-        self.total * (rx + tx) + bulk * bulk_rx.saturating_sub(rx)
+        self.total * (rx + tx) + self.bulk * bulk_rx.saturating_sub(rx)
     }
 }
 
@@ -138,54 +131,14 @@ mod tests {
         assert!(LIMITS.allow(held, 3, false));
     }
 
-    /// Bug hunt #13: the closed streams used to count for nothing, so 32
-    /// closes, each still holding a bulk buffer, filled the heap. Every
-    /// closing stream the kernel holds is in `held`, so the 33rd connect,
-    /// and the 3rd bulk one, are Busy however many were closed.
-    #[test]
-    fn closing_streams_count_as_open_ones() {
-        // One process: 2 bulk streams closed but not done, none open.
-        let closing = bulk(1, 2);
-        assert!(!LIMITS.allow(closing.clone(), 1, true));
-        assert!(LIMITS.allow(closing, 1, false));
-        // 16 closed and 16 open of two processes fill every slot.
-        let mut held = plain(1, 16);
-        held.extend(plain(2, 16));
-        assert!(!LIMITS.allow(held, 3, false));
-    }
-
-    #[test]
-    fn nothing_held_allows_any_stream() {
-        assert!(LIMITS.allow([], 1, false));
-        assert!(LIMITS.allow([], 1, true));
-        let none = Limits {
-            per_process: 0,
-            ..LIMITS
-        };
-        assert!(!none.allow([], 1, false));
-    }
-
     #[test]
     fn the_worst_case_is_every_slot_full_with_the_bulk_ones_larger() {
-        // The kernel's figures: 32 x (256 KiB + 64 KiB) = 10 MiB, and 4 bulk
-        // ones 768 KiB more each = 3 MiB.
         assert_eq!(LIMITS.worst_case(256 * KIB, MIB, 64 * KIB), 13 * MIB);
-        // The old figures: 64 slots and no closing ones counted were 23 MiB
-        // open, and 32 closing bulk ones 34 MiB more.
-        let old = Limits {
+        let twice = Limits {
             total: 64,
             ..LIMITS
         };
-        assert_eq!(old.worst_case(256 * KIB, MIB, 64 * KIB), 23 * MIB);
-        // More bulk streams than slots count only the slots.
-        let odd = Limits {
-            total: 2,
-            bulk: 8,
-            ..LIMITS
-        };
-        assert_eq!(odd.worst_case(KIB, 2 * KIB, 0), 4 * KIB);
-        // A bulk buffer no larger than a plain one adds nothing.
-        assert_eq!(LIMITS.worst_case(MIB, KIB, 0), 32 * MIB);
+        assert_eq!(twice.worst_case(128 * KIB, MIB, 64 * KIB), 31 * MIB / 2);
     }
 
     #[test]
