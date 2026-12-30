@@ -103,6 +103,8 @@ mod strip;
 mod tokens;
 mod tools;
 mod tune;
+#[cfg(test)]
+mod unused_crates;
 mod userbuild;
 mod vbox;
 #[allow(dead_code)] // The hypervisor run loop's case boots it (P6 row 3).
