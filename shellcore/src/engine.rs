@@ -136,6 +136,16 @@ pub(crate) fn capture_output(line: &Line, max: usize, text: &str) {
     }
 }
 
+/// Captures `text`, or as much of its start as fits: a long page or file shown
+/// is its start, not nothing.
+pub(crate) fn capture_start(line: &Line, max: usize, text: &str) {
+    let room = max.saturating_sub(line.output.borrow().len() + 1);
+    let start = &text[..text.floor_char_boundary(room)];
+    capture_output(line, max, start);
+    line.dropped
+        .set(line.dropped.get() + text.len() - start.len());
+}
+
 /// A Rhai engine with the standard packages, every limit set, output captured into
 /// `line`, and the run stopped when `line`'s deadline, an interrupt or the heap
 /// budget is reached.
