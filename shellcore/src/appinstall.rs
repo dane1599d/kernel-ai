@@ -561,10 +561,14 @@ impl Shell {
 
     /// Whether an app built here has the line it runs on, open or stopped: the
     /// supervisor lists it, by a name the plan gives to no service of its own.
+    /// Where no app has that line, a name listed may be a package's not yet
+    /// installed.
     fn app_runs(&self, name: &str) -> bool {
         let listed = self.host.services();
         listed.is_ok_and(|all| all.iter().any(|service| service.name == name))
-            && self.unplanned("app_install", name).is_none()
+            && ["", name]
+                .iter()
+                .all(|name| self.unplanned("app_install", name).is_none())
     }
 
     /// `show uses`: every interface the last build of app `name` imports, as

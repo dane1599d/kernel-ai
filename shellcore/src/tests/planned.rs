@@ -123,8 +123,13 @@ fn planned(files: bool, more: &str) -> (Rc<Planned>, Shell) {
 
 /// [`planned`], with these of Kai's apps installed.
 fn with_apps(files: bool, more: &str, apps: &[&'static str]) -> (Rc<Planned>, Shell) {
+    let plan = kabi::plan::system::plan("llm", files);
+    on_plan(format!("{plan}{more}"), apps)
+}
+
+fn on_plan(plan: String, apps: &[&'static str]) -> (Rc<Planned>, Shell) {
     let host = Rc::new(Planned {
-        plan: format!("{}{more}", kabi::plan::system::plan("llm", files)),
+        plan,
         calls: RefCell::default(),
         written: Cell::new(0),
         answers: Cell::new(true),
@@ -353,6 +358,24 @@ fn an_app_that_is_open_is_installed_already() {
         assert!(!reply.ok && !reply.text.contains("already"), "{reply:?}");
     }
     untouched(&host, &mut shell, "an app that is open");
+}
+
+/// An agent's own line lists it before it is installed, on the shipped plan
+/// and on one with no line for the apps Kai builds.
+#[test]
+fn a_packaged_agent_not_yet_installed_is_not_said_to_be() {
+    let agent =
+        "helper program=comphost caps=serve+component+call uses=llm+shell start=pkg agent=pkg";
+    let shipped = kabi::plan::system::plan("llm", true);
+    let kept = shipped.lines().filter(|l| !has(l, LOCAL_APPS));
+    let without = kept.collect::<Vec<_>>().join("\n");
+    for plan in [shipped, without] {
+        let (host, mut shell) = on_plan(format!("{plan}\n{agent}"), &[]);
+        let listed = host.services().unwrap();
+        assert!(listed.iter().any(|service| service.name == "helper"));
+        let reply = shell.eval("install helper");
+        assert!(!reply.text.contains("already"), "{reply:?}");
+    }
 }
 
 /// With no data disk there is no `pkg` to ask, and the refusal is the plain one.

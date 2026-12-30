@@ -214,14 +214,15 @@ pub fn grammar() -> Result<Grammar, infer::Error> {
 /// (`pack::apps::turn`); an app left out of the turn cannot be named either.
 /// Each build leaks its actions, so llm builds one only when its apps change.
 pub fn grammar_with(groups: &[AppGroup]) -> Result<Grammar, infer::Error> {
-    grammar_counted(groups, apps::estimate)
+    grammar_counted(groups, &apps::estimate)
 }
 
 /// [`grammar_with`], with the apps turn's tokens given by `count`
 /// (`pack::apps::turn_counted`): llm passes the engine's tokenizer.
+/// `dyn`, so llm holds one copy of this: test boots give it few spare pages.
 pub fn grammar_counted(
     groups: &[AppGroup],
-    count: impl Fn(&str) -> usize,
+    count: &dyn Fn(&str) -> usize,
 ) -> Result<Grammar, infer::Error> {
     let (apps_turn, left_out) = apps::turn_counted(groups, count);
     let shown: Vec<AppGroup> = groups
