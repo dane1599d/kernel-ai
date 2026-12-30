@@ -45,6 +45,20 @@ pub fn boot_disk() -> Option<diskmap::Guid> {
     const { assert!(core::mem::offset_of!(limine::file::File, gpt_disk_uuid) == 60) };
     let file = crate::EXECUTABLE_FILE.response()?.executable_file();
     let (start, end) = (file.gpt_disk_uuid, file.gpt_part_uuid.a);
+    let hex = |u: limine::uuid::Uuid| (u.a, u.b, u.c, u.d);
+    crate::log!(
+        "loader file: rev {} media {} ip {:x} port {:x} part {:x} mbr {:x} disk {:x?} gpt-part {:x?} fs {:x?} path {:?}",
+        file.revision,
+        file.media_type,
+        file.tftp_ip,
+        file.tftp_port,
+        file.partition_index,
+        file.mbr_disk_id,
+        hex(file.gpt_disk_uuid),
+        hex(file.gpt_part_uuid),
+        hex(file.part_uuid),
+        file.path()
+    );
     // The bytes as the GPT has them.
     let mut guid = [0u8; 16];
     guid[..2].copy_from_slice(&start.b.to_le_bytes());
