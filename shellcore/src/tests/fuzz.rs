@@ -128,9 +128,9 @@ fn the_package_line_parser_reads_any_line() {
     let mut rng = Rng(0x9ac_4a9e);
     for _ in 0..20_000 {
         let text = line(&mut rng);
-        if let Some(Ok(parsed)) = line::parse(&text) {
+        if let Some(Ok(command)) = line::parse(&text) {
             // Whatever it took as a package name is one.
-            let names = match &parsed.command {
+            let names = match &command {
                 line::Command::Install(names) | line::Command::Remove(names) => names.clone(),
                 _ => Vec::new(),
             };

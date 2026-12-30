@@ -22,7 +22,6 @@ pub enum ActCase {
     Rule,
     /// `act-stop` (#887): the person's Stop while llm answers stops the line.
     Stop,
-    PkgLocal,
     Convo,
     FsAct,
     /// `fs-busy`: a save while another caller's `fs` action is open waits
@@ -372,6 +371,9 @@ pub enum SelfTest {
     /// The same system with no memory left for an app: opening it says so
     /// (`desk-no-memory`).
     DeskNoMemory,
+    /// The same system asked for a goal, an install and an app, none of which
+    /// it can do: each answer says so and asks nothing (`desk-honest`).
+    DeskHonest,
     /// The same system while llm says it is not warm for `llm.cold_ms`: the
     /// panel says "Kai is getting ready" until it is (`desk-warming`, founder
     /// test 2).

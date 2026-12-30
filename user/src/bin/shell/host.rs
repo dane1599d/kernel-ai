@@ -21,6 +21,10 @@ impl Host for System {
         build::ask_pkg(pkg_route()?, request)
     }
 
+    fn packages(&self) -> Result<Vec<shellcore::Package>, String> {
+        build::packages(pkg_route()?)
+    }
+
     fn unix_seconds(&self) -> Option<u64> {
         sys::clock_now().ok()
     }

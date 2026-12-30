@@ -205,6 +205,11 @@ impl shellcore::Host for AppHost {
             .ok_or_else(|| ActError::Unavailable(String::from("one call a request")))
     }
 
+    /// The gate opens each app itself.
+    fn planned(&self, _: shellcore::Need<'_>) -> Result<bool, String> {
+        Ok(true)
+    }
+
     fn pkg(&self, request: &str) -> Result<String, String> {
         match request.starts_with("local-next ") {
             true => Ok(String::from("0.0.1")),

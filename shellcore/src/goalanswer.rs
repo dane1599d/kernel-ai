@@ -33,6 +33,9 @@ impl Shell {
     /// The person's typed `goal_answer <id> <text>`: `rest` is what follows the
     /// row's name.
     pub(crate) fn goal_answer_typed(&mut self, rest: &str) -> Reply {
+        if let Some(why) = self.unplanned("goal_answer", "") {
+            return Reply::err(why);
+        }
         let (goal, text) = rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));
         let Ok(goal) = goal.parse::<u64>() else {
             return Reply::err("usage: goal_answer <goal> <your answer>");

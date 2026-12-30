@@ -339,7 +339,6 @@ impl Shell {
             call: None,
             offer: None,
             menu: Some(ask.call.clone()),
-            pkg: None,
             standing: None,
             model: None,
             app: None,

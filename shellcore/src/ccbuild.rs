@@ -160,12 +160,17 @@ pub fn valid_name(name: &str) -> bool {
     kabi::pkgname::is_valid(name)
 }
 
-/// `pkg`'s `local` answer, `<name> <version> generation <n> from <parent>`,
-/// for the build of `name` at `version`: the generation it made and its parent.
-pub(crate) fn installed(text: &str, name: &str, version: &str) -> Option<(u64, u64)> {
+/// `pkg`'s `local` answer, `<name> <version> generation <n> from <parent>`
+/// and ` started` when the app runs now, for the build of `name` at
+/// `version`: the generation it made, its parent, and whether it started.
+pub(crate) fn installed(text: &str, name: &str, version: &str) -> Option<(u64, u64, bool)> {
+    let (text, started) = match text.strip_suffix(" started") {
+        Some(rest) => (rest, true),
+        None => (text, false),
+    };
     match text.split(' ').collect::<alloc::vec::Vec<_>>()[..] {
         [got, v, "generation", n, "from", parent] if got == name && v == version => {
-            Some((n.parse().ok()?, parent.parse().ok()?))
+            Some((n.parse().ok()?, parent.parse().ok()?, started))
         }
         _ => None,
     }
@@ -272,18 +277,22 @@ impl Shell {
             action: String::from("cc_build"),
             owner: String::from("pkg"),
             res: String::from("pkg-generation"),
-            before: made.map_or_else(String::new, |(_, parent)| format!("{parent}")),
-            after: made.map_or_else(String::new, |(n, _)| format!("{n}")),
-            inverse: made.map(|(n, parent)| Inverse::Local {
+            before: made.map_or_else(String::new, |(_, parent, _)| format!("{parent}")),
+            after: made.map_or_else(String::new, |(n, _, _)| format!("{n}")),
+            inverse: made.map(|(n, parent, _)| Inverse::Local {
                 from: n,
                 to: parent,
             }),
         };
         self.log_build(asker, script, "ran", State::Done, Some(change));
         match made {
-            Some((n, _)) => Reply::ok(format!(
-                "built {name} {version} ({} bytes) and installed it as generation {n}. undo",
-                built.bytes
+            Some((n, _, started)) => Reply::ok(format!(
+                "built {name} {version} ({} bytes) and installed it as generation {n}{}. undo",
+                built.bytes,
+                match started {
+                    true => "",
+                    false => ", but it did not start",
+                }
             )),
             None => Reply::ok(format!(
                 "built {name} {version} and installed it, but pkg's answer gives no undo: {}",

@@ -360,6 +360,10 @@ fn installed(vol: &mut dyn Volume, name: &str) -> Result<Option<Vec<u8>>, String
     };
     match kaiagent::package::check(&object) {
         Ok(_) => Ok(Some(object)),
+        // Still an error, so no agent of an installed app's name is offered.
+        Err(_) if !is_agent(&object) => Err(format!(
+            "no agent called {name}: the package of that name is no agent"
+        )),
         Err(_) => Err(format!("{name} is installed, and not as an agent")),
     }
 }

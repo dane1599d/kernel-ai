@@ -69,7 +69,6 @@ impl Shell {
             call: None,
             offer: offer.clone(),
             menu: None,
-            pkg: None,
             standing: None,
             model: None,
             app: None,

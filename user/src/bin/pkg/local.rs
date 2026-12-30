@@ -3,13 +3,16 @@
 //!
 //! - `local-next <component>`: the version the next build takes, `ok <version>`;
 //!   read-only, from any caller.
+//! - `opens <name>`, from the shell only: whether an app called that starts
+//!   here once installed, `ok yes` or `ok no`. Asked before an app is built.
 //! - `local <component> sha256 <hex>`, from the shell only, with the
 //!   artifact's File handle moved by CALL_H, and nothing else: refused unless
 //!   the bytes read are the ones `cc` built, by that hash (C on #626), then
 //!   published into `local`, signed by the
 //!   device key, checked, installed as a new generation and started; `ok <name>
 //!   <version> generation <n> from <parent>`, which the shell's undo switches
-//!   back to. `pkg` reads that one file through its handle and no other.
+//!   back to, and ` started` after it only if the app runs now. `pkg` reads
+//!   that one file through its handle and no other.
 //! - `switch-back <to> <from>`, from the shell only: its undo of such an
 //!   install, back to `<from>`'s parent `<to>`, only while `<from>` is still
 //!   current, and each app it takes out ends (`withdraw`); `ok generation <n>`.
@@ -26,7 +29,10 @@
 pub(crate) mod agent;
 pub(crate) mod agent_mirror;
 
-use super::{BootRepo, Calls, IMAGE_NAMES, KNOWN, NoLedger, now, start_apps, withdraw_apps};
+use super::{
+    BootRepo, CALL_MS, Calls, IMAGE_NAMES, KNOWN, NoLedger, now, start_apps, supervisor,
+    withdraw_apps,
+};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -56,8 +62,8 @@ pub(crate) fn answer(
     let (verb, rest) = text.split_once(' ').unwrap_or((text, ""));
     let answer = match verb {
         "local-next" => next(vol, rest),
-        "local" | "switch-back" | "install-agent" | "agent-manifest" | "agent-install"
-        | "agent-remove" | "agent-run" | "agent-list"
+        "opens" | "local" | "switch-back" | "install-agent" | "agent-manifest"
+        | "agent-install" | "agent-remove" | "agent-run" | "agent-list"
             if !from_shell(caller) =>
         {
             Err(format!("only the shell may ask for {verb}"))
@@ -68,6 +74,7 @@ pub(crate) fn answer(
         "agent-remove" => agent::remove(vol, rest),
         "agent-run" => agent::run_installed(vol, rest),
         "agent-list" => agent::list(vol),
+        "opens" => opens(rest),
         "local" => install(vol, rest, handles),
         "switch-back" => switch_back(vol, rest),
         _ => return None,
@@ -85,6 +92,29 @@ fn from_shell(pid: u64) -> bool {
     metrics.processes[..count]
         .iter()
         .any(|p| p.pid == pid && pid != 0 && p.name() == SHELL)
+}
+
+/// `opens <name>`: an app of a name no package may have never starts.
+fn opens(name: &str) -> Result<String, String> {
+    let yes = kabi::pkgname::is_valid(name) && not_started_here(name)?.is_none();
+    Ok(format!("ok {}", if yes { "yes" } else { "no" }))
+}
+
+/// Why no package may start `service` on this system, as the supervisor's plan
+/// has it; `None` when one may.
+pub(crate) fn not_started_here(service: &str) -> Result<Option<&'static str>, String> {
+    let ask = supervise::encode_may_run(service);
+    let mut reply = [0u8; 256];
+    let len = sys::call_route(supervisor(), ask.as_bytes(), &mut reply, CALL_MS)
+        .map_err(|e| format!("the supervisor did not answer {service}'s may-run: {e:?}"))?;
+    match core::str::from_utf8(&reply[..len.min(reply.len())]).unwrap_or("") {
+        "ok" => Ok(None),
+        supervise::NOT_FROM_PKG => Ok(Some("its plan line runs the image's version")),
+        supervise::NOT_PLANNED => Ok(Some("this system plans no service for it")),
+        other => Err(format!(
+            "the supervisor refused {service}'s may-run: {other}"
+        )),
+    }
 }
 
 /// `local-next <component>`: a question any caller may ask, so it makes no
@@ -157,18 +187,21 @@ fn install(vol: &mut FsVolume<Calls>, rest: &str, handles: &[Handle]) -> Result<
     // parent for the shell's undo, even if starting the app fails or the
     // parent cannot be read (then the shell has no undo to offer).
     let parent = store::generation(vol, n).ok().map(|g| g.parent);
-    match start_apps(vol, n) {
-        Ok(started) => {
-            for line in started {
-                println!("pkg: started from local: {line}");
-            }
-        }
-        Err(why) => println!("pkg: generation {n} is current, but not started: {why}"),
+    let lines = start_apps(vol, n).unwrap_or_else(|why| {
+        println!("pkg: generation {n} is current, but not started: {why}");
+        Vec::new()
+    });
+    for line in &lines {
+        println!("pkg: started from local: {line}");
     }
-    let made = format!("ok {} {} generation {n}", published.name, published.version);
+    let own = format!("{} {}", published.name, published.version);
+    let started = match lines.iter().any(|l| l.starts_with(&format!("{own} as "))) {
+        true => " started",
+        false => "",
+    };
     Ok(match parent {
-        Some(parent) => format!("{made} from {parent}"),
-        None => made,
+        Some(parent) => format!("ok {own} generation {n} from {parent}{started}"),
+        None => format!("ok {own} generation {n}"),
     })
 }
 

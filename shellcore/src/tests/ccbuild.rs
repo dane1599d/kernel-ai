@@ -27,7 +27,10 @@ fn answers(host: &FakeHost, answers: &[Result<&str, &str>]) {
 fn an_app_is_built_installed_from_local_and_undone_by_switching_back() {
     let host = FakeHost::new();
     let mut shell = shell(&host);
-    answers(&host, &[Ok("0.0.3"), Ok("hello 0.0.3 generation 5 from 4")]);
+    answers(
+        &host,
+        &[Ok("0.0.3"), Ok("hello 0.0.3 generation 5 from 4 started")],
+    );
     *host.cc_built.borrow_mut() = Some(Ok(built(true)));
     assert_eq!(
         shell.eval("cc build hello"),
@@ -150,6 +153,7 @@ fn a_local_answer_out_of_shape_gets_no_undo() {
         "other 0.0.1 generation 5 from 4",
         "hello 0.0.1 generation five from 4",
         "hello 0.0.1 generation 5 from 4 extra",
+        "hello 0.0.1 generation 5 started",
         "hello 0.0.9 generation 5 from 4",
     ] {
         let host = FakeHost::new();

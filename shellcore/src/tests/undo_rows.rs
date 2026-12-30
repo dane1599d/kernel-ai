@@ -126,10 +126,6 @@ const CASES: &[(&str, Run)] = &[
             "start notes",
         )
     }),
-    ("pkg_install", || line(&[], &[], "install notes")),
-    ("pkg_remove", || {
-        line(&[], &["install notes"], "remove notes")
-    }),
     ("fs_create", || line(&[FS_CREATE], &[], MAKE_NOTES)),
     ("fs_write", || {
         line(
@@ -254,6 +250,10 @@ const NO_CASE: &[(&str, &str)] = &[
     ("tune_undo", "it is the undo of tune"),
     // No runner anywhere yet: a call is refused as typed-only.
     ("component_revert", "nothing runs it yet"),
+    // Only a packaged agent goes in or out, by its own ask, and its undo is
+    // tested there (tests/agentinstall.rs, tests/agentremove.rs).
+    ("pkg_install", "an agent's only"),
+    ("pkg_remove", "an agent's only"),
     // Its undo is "nothing installed until the card's yes": a build installs
     // nothing, so there is nothing to put back (tests/appbuild.rs).
     ("app_build", "a build installs nothing"),

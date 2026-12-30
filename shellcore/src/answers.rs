@@ -114,9 +114,6 @@ impl Shell {
             self.remember(&pending, "Not run: the question expired");
             return Reply::err("the script expired; ask again");
         }
-        if pending.pkg.is_some() && !is_show(text) {
-            return self.answer_pkg(pending, text);
-        }
         if pending.model.is_some() && !is_show(text) {
             return self.answer_model(pending, text);
         }

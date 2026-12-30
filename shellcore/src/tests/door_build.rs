@@ -34,7 +34,7 @@ fn a_build_is_the_typed_lines_install_logged_as_the_editor_s_and_undone_the_same
     let report = shell.door_build(DOOR_APP, "hello", true).unwrap();
     assert_eq!(
         report,
-        "ok built hello 0.0.3 (5120 bytes) and installed it as generation 5. undo"
+        "ok built hello 0.0.3 (5120 bytes) and installed it as generation 5, but it did not start. undo"
     );
     assert_eq!(
         *host.pkg_sent.borrow(),

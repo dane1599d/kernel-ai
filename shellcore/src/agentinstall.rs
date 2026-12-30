@@ -1,9 +1,9 @@
 //! Installing a packaged agent (agents plan P4c-2; ADR 0013 §6; P4 design
 //! check decisions 1 to 3).
 //!
-//! `install <name>` typed, or the act model's `pkg_install`, for a name the
-//! image's P1 repository does not hold, asks `pkg` for `agent-manifest
-//! <name>`: an agent package's verified manifest and its SHA-256. Then:
+//! `install <name>` typed, or the act model's `pkg_install`, asks `pkg` for
+//! `agent-manifest <name>`: an agent package's verified manifest and its
+//! SHA-256. Then:
 //!
 //! - **It always asks**, whoever named it: nothing yet confines an
 //!   `interactive` agent to an open window. An agent's own step may not
@@ -67,7 +67,7 @@ pub(crate) struct Offer {
 
 impl Shell {
     /// An install of `names` when it is one agent package: `None` for anything
-    /// else, which installs as P1's packages do.
+    /// else, which nothing here installs (`packages`).
     /// `decision` is the model's call's consent, `None` for a typed line.
     pub(crate) fn agent_install(
         &mut self,
@@ -79,9 +79,8 @@ impl Shell {
         let [name] = names else {
             return None;
         };
-        // A version (`notes@2.0.0`) is P1's, never an agent's (r242).
-        let base = name.split('@').next().unwrap_or(name);
-        if name.contains('@') || crate::pkg::REPOSITORY.iter().any(|p| p.name == base) {
+        // An agent is asked for by its name alone, never a version (r242).
+        if name.contains('@') {
             return None;
         }
         let offer = match self.offered_agent(name) {
@@ -288,14 +287,13 @@ impl Shell {
     fn agent_manifest(&mut self, name: &str, ask: &str) -> Result<Option<Offer>, String> {
         let text = match self.host.agent_pkg(ask) {
             Ok(Ok(text)) => text,
-            // Not an agent: P1's packages say what it is. Any other refusal
-            // is pkg's to tell, never hidden behind P1's (r242).
+            // Not an agent. Any other refusal is pkg's to tell (r242).
             Ok(Err(why)) if why.starts_with("no agent called") => return Ok(None),
             Ok(Err(why)) => return Err(why),
             Err(why) => {
                 return Err(format!(
-                    "{name} is not in the image's repository, and pkg did not say \
-                     whether it is an agent: {why}"
+                    "this version of Kernel AI installs no packages but agents, and pkg did not \
+                     say whether {name} is one: {why}"
                 ));
             }
         };

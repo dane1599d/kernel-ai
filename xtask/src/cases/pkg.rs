@@ -150,6 +150,18 @@ pub(super) const CASES: &[TestCase] = &[
         ],
         ..case("desk-no-memory", "test=desk-no-memory")
     },
+    // The same system asked for a goal, an install and an app: its plan runs
+    // no `goals`, installs nothing and has no `start=pkg` line, so each answer
+    // says so at once. The mock model picks the rows.
+    TestCase {
+        server: true,
+        data: Some(VIRTIO),
+        memory_mib: Some(2048),
+        expect: &[
+            "desk-honest: a goal, an install and an app were each refused with why, with no card and nothing recorded as done",
+        ],
+        ..case("desk-honest", "test=desk-honest")
+    },
     // P4 task 8: a saved appearance repaints `desktop` at once and holds across
     // its restart, read from the screen's own pixels. `kai-data` holds the
     // appearance (`/system/state`).

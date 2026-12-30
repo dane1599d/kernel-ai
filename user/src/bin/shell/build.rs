@@ -376,6 +376,25 @@ pub fn install(
     pkg_answer(&reply[..len])
 }
 
+/// Every package `pkg` lists.
+pub fn packages(pkg: Handle) -> Result<Vec<shellcore::Package>, String> {
+    let mut reply = vec![0u8; kabi::MAX_MESSAGE];
+    let rows = kaipkg::catalog::read(|request| {
+        let len = sys::call_route(pkg, request.as_bytes(), &mut reply, PKG_CALL_MS)
+            .map_err(|e| format!("{NO_ANSWER} ({e:?})"))?;
+        core::str::from_utf8(&reply[..len.min(reply.len())])
+            .map(String::from)
+            .map_err(|_| String::from("pkg's answer is not text"))
+    })?;
+    let package = |row: kaipkg::catalog::Row| shellcore::Package {
+        name: row.name,
+        version: format!("{}", row.version),
+        installed: row.place == kaipkg::catalog::Place::Installed,
+        summary: row.summary,
+    };
+    Ok(rows.into_iter().map(package).collect())
+}
+
 /// One request to `pkg`: the text after its `ok`.
 /// [`ask_pkg`] for an answer of up to one message: an app's rows.
 pub fn ask_pkg_long(pkg: Handle, request: &str) -> Result<String, String> {
