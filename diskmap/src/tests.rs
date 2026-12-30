@@ -73,6 +73,43 @@ fn a_written_table_reads_back() {
     assert!(table.find(ESP_TYPE).is_none());
 }
 
+/// A disk with GUID `id` that holds a partition of each of `kinds`.
+fn holding(id: u8, kinds: &[Guid]) -> Table {
+    let mut table = read(&mut disk(&specs())).unwrap();
+    table.partitions = vec![table.partitions[0].clone(); kinds.len()];
+    (0..kinds.len()).for_each(|n| table.partitions[n].kind = kinds[n]);
+    table.disk_guid = g(id);
+    table
+}
+
+#[test]
+fn a_boot_uses_its_own_disks_partitions_first_and_no_other_disks_slots() {
+    // A whole system, its slots alone, files alone, and neither.
+    let w = &[KAI_R_TYPE, KAI_A_TYPE, KAI_B_TYPE, KAI_DATA_TYPE][..];
+    let (s, f, n) = (&w[..3], &w[3..], &[ESP_TYPE][..]);
+    // The disks in the order found, the one the loader names, then whose slots
+    // and whose files the boot uses.
+    for (disks, boot, slots, files) in [
+        // Another whole system, found first or last.
+        (vec![(1, w), (2, w)], Some(2), Some(1), Some(1)),
+        (vec![(1, w), (2, w)], Some(1), Some(0), Some(0)),
+        // Files on a disk of their own, as a build from source has them.
+        (vec![(1, n), (2, f), (3, w)], Some(1), None, Some(1)),
+        (vec![(1, f), (2, s)], Some(2), Some(1), Some(0)),
+        // No disk named: the only one with a recovery slot.
+        (vec![(1, f), (2, w)], None, Some(1), Some(1)),
+        // Not known which, or one the kernel cannot read: nobody's slots.
+        (vec![(1, w), (2, w)], None, None, Some(0)),
+        (vec![(1, f), (2, w), (2, w)], Some(2), None, Some(0)),
+        (vec![(1, f), (2, w)], Some(9), None, Some(0)),
+    ] {
+        let tables: Vec<_> = disks.iter().map(|&(id, k)| holding(id, k)).collect();
+        let on = |kind| chosen(&tables, boot.map(g), kind);
+        assert_eq!(on(KAI_DATA_TYPE), files, "{boot:?} of {disks:?}");
+        assert!(s.iter().all(|&k| on(k) == slots), "{boot:?} of {disks:?}");
+    }
+}
+
 #[test]
 fn crc32_matches_the_check_value() {
     assert_eq!(crc32(b"123456789"), 0xCBF4_3926);

@@ -139,11 +139,10 @@ pub const SYSTEM_SETTINGS: u64 = Badge {
 .raw();
 
 /// The badge of the startup `Dir` a plan line's `dir=restart` grants:
-/// `/system/state/restart`, which holds only the restart window the shell
-/// saves from a Settings click (`kai-updates 1`), for `updated` to follow. Read
+/// `/system/state/restart`, which holds only the restart window
+/// (`kai-updates 1`, which no setting saves today) for `updated` to follow. Read
 /// only, as [`SYSTEM_SETTINGS`] is: the kernel gives it READ and ENUMERATE, and
-/// `fs` refuses any change through it. The shell writes it through its own
-/// `/system/state`. Fixed; object 6.
+/// `fs` refuses any change through it. Fixed; object 6.
 pub const SYSTEM_RESTART: u64 = Badge {
     volume: SYSTEM,
     file: false,

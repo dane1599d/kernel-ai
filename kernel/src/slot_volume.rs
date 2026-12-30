@@ -1,9 +1,7 @@
 //! A system slot's `boot/slot` record, read from the slot's own FAT32 volume
 //! through `espfat`, read-only: R rebuilds a lost `KaiBootState` from these
-//! (ADR 0008 §4, [`bootslot::rebuild`]). Only the boot disk's slots are read
-//! ([`block::with_boot_partition`]): a second Kernel AI disk's records are
-//! never taken for this one's. Nothing here writes a slot; `updated` alone
-//! does, through its SLOT_* calls.
+//! (ADR 0008 §4, [`bootslot::rebuild`]). Nothing here writes a slot; `updated`
+//! alone does, through its SLOT_* calls.
 
 use crate::block::{self, Device};
 use bootslot::Slot;
@@ -40,7 +38,7 @@ pub fn releases() -> (Option<u32>, Option<u32>) {
 
 /// The boot disk's GPT GUID, from the file Limine loaded the kernel from;
 /// `None` when it names none.
-fn boot_disk() -> Option<diskmap::Guid> {
+pub fn boot_disk() -> Option<diskmap::Guid> {
     let uuid = crate::EXECUTABLE_FILE
         .response()?
         .executable_file()
@@ -68,7 +66,7 @@ fn release(slot: Slot) -> Option<u32> {
         Slot::B => diskmap::KAI_B_TYPE,
         Slot::R => return None,
     };
-    block::with_boot_partition(boot_disk(), kind, |part| {
+    block::with_partition(kind, |part| {
         let sectors = part.sectors();
         let mut volume = espfat::Volume::open(Volume(part), 0, sectors).ok()?;
         let record = volume.read_file("boot/slot", RECORD_MAX).ok()?;

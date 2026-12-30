@@ -15,7 +15,7 @@ pub mod files;
 use access::AppAccess;
 use alloc::string::String;
 use alloc::vec::Vec;
-use files::{Appearance, Apps, Memory, Updates};
+use files::{Appearance, Apps, Memory};
 
 /// The pages, in the order the tabs show them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,8 +160,6 @@ pub enum Intent {
     UseProfile(String),
     /// The keep-running switch for one app.
     KeepRunning { app: String, on: bool },
-    /// Writes `updates.cbor`.
-    RestartWindow(Option<(u16, u16)>),
     /// Takes network grant `n` back (`net-revoke <n>`, P5 task 13).
     RevokeNet(u32),
     /// Changes memory `id` to `text` (`memory-edit <id> <text>`): the shell
@@ -187,7 +185,6 @@ pub struct Settings {
     /// Every app that can nap, by name; [`Settings::apps`] says which stay.
     pub nappable: Vec<String>,
     pub apps: Apps,
-    pub updates: Updates,
     /// The hosts each app may reach.
     pub net: Vec<NetLine>,
     /// The last read of the hosts, or of the rules, failed: the page says so,
@@ -292,16 +289,6 @@ impl Settings {
         (!self.memories.is_empty()).then_some(Intent::ForgetAllMemories)
     }
 
-    /// Setting the restart window; `None` turns it off. Ends that are not
-    /// minutes of a day, or the same minute, are refused.
-    pub fn restart_window(&self, window: Option<(u16, u16)>) -> Option<Intent> {
-        let window = match window {
-            Some((start, end)) => Some(files::window(start, end)?),
-            None => None,
-        };
-        (window != self.updates.restart_window).then_some(Intent::RestartWindow(window))
-    }
-
     /// Records that `app`'s `row` is allowed or withheld now; a row that is not
     /// listed stays unlisted.
     fn allow(&mut self, app: &str, row: &str, allowed: bool) {
@@ -325,7 +312,6 @@ impl Settings {
             Intent::KeepRunning { app, on } => {
                 self.apps.set(app, *on);
             }
-            Intent::RestartWindow(w) => self.updates.restart_window = *w,
             Intent::RevokeNet(id) => self.net.retain(|n| n.id != *id),
             Intent::ForgetMemory(id) => self.memories.retain(|m| m.id != *id),
             Intent::MemoryProposals(on) => self.memory.proposals = *on,

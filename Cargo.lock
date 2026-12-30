@@ -2468,7 +2468,6 @@ dependencies = [
  "agentabi",
  "agentid",
  "appabi",
- "bootslot",
  "ccserve",
  "comp-models",
  "comp-settings-window",

@@ -147,11 +147,6 @@ impl View {
     }
 }
 
-/// `hh:mm` for minute `m` of the day.
-pub fn clock(m: u16) -> String {
-    format!("{:02}:{:02}", m / 60, m % 60)
-}
-
 /// The window's tree for `settings` as `view` shows it.
 pub fn build(settings: &Settings, view: &mut View) -> Vec<Entry> {
     let page = Page::ALL[view.page.min(Page::ALL.len() - 1)];

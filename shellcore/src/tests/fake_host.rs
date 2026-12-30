@@ -651,15 +651,6 @@ impl Host for FakeHost {
         Ok(())
     }
 
-    fn restart_read(&self) -> Result<Option<String>, String> {
-        self.state_read("restart_read", &self.restart_file)
-    }
-
-    fn restart_write(&self, text: &str) -> Result<(), String> {
-        *self.restart_file.borrow_mut() = Some(String::from(text));
-        Ok(())
-    }
-
     fn apps(&self) -> Option<&RefCell<crate::apps::Apps>> {
         Some(&self.apps)
     }

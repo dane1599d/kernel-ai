@@ -160,7 +160,8 @@ const SLOT_A_NVME: TestCase = slot(
 
 /// Part C: the whole system on disks of 4 KiB blocks. The boot disk holds
 /// the slots and `kai-data` as partition 5, and the model is on a disk of
-/// its own; NVMe for both when `nvme`. R installs, A commits, then a boot
+/// its own; NVMe for both when `nvme`, beside a virtio-blk disk with another
+/// `kai-data`, which is found first and not used. R installs, A commits, a boot
 /// writes files through `fs` and the next reads them back. `test=files` runs
 /// no slot lever (`kernel/src/main.rs`), so those two boots print no `slots:`
 /// line, and what they show is the boot disk's `kai-data` kept across boots.
@@ -173,6 +174,7 @@ const fn os(
     TestCase {
         boot_data: true,
         disk: Some(Fixture::Gguf),
+        data: if nvme { Some(VIRTIO) } else { None },
         nvme,
         resets: false,
         ..slot(name, cmdline, nvme, expect)
@@ -499,13 +501,13 @@ mod tests {
             )
         );
         // Every slot case boots a 4Kn slot disk on each of its boots, and a C
-        // case's `kai-data` is the boot disk's on each, never a disk of its own.
+        // case's `kai-data` is the boot disk's on each, beside another on NVMe.
         for case in CASES.iter().filter(|c| c.slots) {
             let mut boot = Some(case);
             while let Some(b) = boot {
                 assert!(b.slots && b.four_k, "{}", b.name);
                 assert_eq!(b.boot_data, case.boot_data, "{}", b.name);
-                assert!(!b.boot_data || b.data.is_none(), "{}", b.name);
+                assert!(!b.boot_data || b.data.is_some() == b.nvme, "{}", b.name);
                 assert!(!(b.boot_data && b.keeps_slot_b), "{}", b.name);
                 boot = b.then;
             }

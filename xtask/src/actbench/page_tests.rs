@@ -318,7 +318,6 @@ fn every_host_method_that_changes_something_is_kept() {
         "refused_rules_read",
         "keep_read",
         "agents_read",
-        "restart_read",
         "withheld_read",
         "net_grants_read",
         "standing_read",

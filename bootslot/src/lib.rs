@@ -589,12 +589,14 @@ pub fn up(nv: &mut Nv, slot: Slot) {
 
 /// Whether `slot`, now that it is *up*, commits with no probation: a trial
 /// whose release the other system slot holds too, as on a first install and
-/// when R falls back to the copy that install left. Probation chooses between
-/// a new release and the older one that worked; here there is no older one,
-/// and sittings shorter than probation would only spend the tries and leave
-/// the machine in R. An update is newer than what runs, so it is never this.
+/// when R falls back to the copy that install left, or one beside a slot that
+/// may not boot. Probation chooses between a new release and the older one
+/// that worked; here there is no older one, and sittings shorter than probation
+/// would only spend the tries and leave the machine in R. A committed slot may
+/// always boot, so an update beside one is never this.
 pub fn commits_at_up(record: &Record, slot: Slot) -> bool {
-    !record.slot(slot).successful && record.same_release(slot)
+    let alone = |other| record.same_release(slot) || !may_boot(record, other);
+    !record.slot(slot).successful && slot.other().is_some_and(alone)
 }
 
 /// *commit*: `slot` passed probation, or needed none ([`commits_at_up`]); the
