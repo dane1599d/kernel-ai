@@ -253,6 +253,9 @@ fn strict(line: &Rc<Line>, config: &Config, granted: &[&'static str], tx: &Tx) -
     // write `floor` for "rounded down" all the same. Both are in `HELPERS`.
     engine.register_fn(agentabi::FLOOR.name, |x: INT| x);
     engine.register_fn(agentabi::FIXED.name, fixed);
+    // Rhai's names are `to_upper` and `to_lower`; models write Rust's.
+    engine.register_fn("to_uppercase", |s: &str| s.to_uppercase());
+    engine.register_fn("to_lowercase", |s: &str| s.to_lowercase());
     data::register(&mut engine, line, config.max_output);
     register(&mut engine, granted, tx);
     engine
