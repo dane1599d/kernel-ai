@@ -39,32 +39,17 @@ pub fn releases() -> (Option<u32>, Option<u32>) {
 /// The boot disk's GPT GUID, from the file Limine loaded the kernel from;
 /// `None` when it names none.
 pub fn boot_disk() -> Option<diskmap::Guid> {
-    // limine 0.6.5's `File` leaves out the unused word Limine has after
-    // `media_type`, so the GUID starts 4 bytes into its `gpt_disk_uuid`. A
-    // version that puts it right stops the build here.
-    const { assert!(core::mem::offset_of!(limine::file::File, gpt_disk_uuid) == 60) };
+    // Where Limine's `limine_file` has `gpt_disk_uuid`, the GPT's own bytes.
+    // limine 0.6.5's fields read other bytes: its `File` lacks the unused word
+    // before `tftp_ip`, and its `Uuid` is not `repr(C)`.
+    const AT: usize = 64;
+    const { assert!(AT + 16 <= size_of::<limine::file::File>()) };
     let file = crate::EXECUTABLE_FILE.response()?.executable_file();
-    let (start, end) = (file.gpt_disk_uuid, file.gpt_part_uuid.a);
-    let hex = |u: limine::uuid::Uuid| (u.a, u.b, u.c, u.d);
-    crate::log!(
-        "loader file: rev {} media {} ip {:x} port {:x} part {:x} mbr {:x} disk {:x?} gpt-part {:x?} fs {:x?} path {:?}",
-        file.revision,
-        file.media_type,
-        file.tftp_ip,
-        file.tftp_port,
-        file.partition_index,
-        file.mbr_disk_id,
-        hex(file.gpt_disk_uuid),
-        hex(file.gpt_part_uuid),
-        hex(file.part_uuid),
-        file.path()
-    );
-    // The bytes as the GPT has them.
-    let mut guid = [0u8; 16];
-    guid[..2].copy_from_slice(&start.b.to_le_bytes());
-    guid[2..4].copy_from_slice(&start.c.to_le_bytes());
-    guid[4..12].copy_from_slice(&start.d);
-    guid[12..].copy_from_slice(&end.to_le_bytes());
+    // SAFETY: the bytes are inside `file`, as just checked, and Limine set them.
+    let guid = unsafe {
+        let at = core::ptr::from_ref(file).cast::<u8>().add(AT);
+        at.cast::<[u8; 16]>().read()
+    };
     (guid != [0; 16]).then_some(diskmap::Guid(guid))
 }
 

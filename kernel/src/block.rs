@@ -321,10 +321,6 @@ pub fn scan() {
         tables.push(table);
     }
     let boot = crate::slot_volume::boot_disk();
-    for table in &tables {
-        log!("block: a disk's GUID is {:x?}", table.disk_guid.0);
-    }
-    log!("block: the loader's is {:x?}", boot.map(|g| g.0));
     let mut found: Vec<Found> = Vec::new();
     for (kind, name) in KNOWN {
         let chosen = diskmap::chosen(&tables, boot, kind);
