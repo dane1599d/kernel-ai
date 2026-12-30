@@ -18,14 +18,19 @@ pub const RESERVED: &str =
 pub const BAD_NAME: &str = "err an app's name is 2-12 of a-z, 0-9 and -, starting with a letter";
 /// The answer to one app more than [`MAX_LOCAL`].
 pub const FULL: &str = "err this system runs at most 4 apps built here: remove one first";
+/// The answer to a `run-local` of an app that stays closed ([`stays_down`]).
+pub const STAYS_DOWN: &str = "err it was stopped or could not run, so it stays closed";
 
 /// The system's own names a plan may not list, beside its built-in agents':
-/// its programs, the product's, and each everyday name `ui_open` takes for one
-/// of its apps (`agentabi::UI_OPEN`).
-const SYSTEM: [&str; 20] = [
+/// its programs, the product's, each everyday name `ui_open` takes for one
+/// of its apps (`agentabi::UI_OPEN`), and what a card that asks for consent
+/// says, since `desktop` puts an app's name before its window's own title.
+const SYSTEM: [&str; 25] = [
     "agent",
+    "allow",
     "commandline",
     "comphost",
+    "consent",
     "console",
     "controlpanel",
     "edit",
@@ -35,13 +40,16 @@ const SYSTEM: [&str; 20] = [
     "kaios",
     "kernel",
     "kernelai",
+    "permission",
     "preferences",
     "scriptrun",
+    "security",
     "supervisor",
     "system",
     "taskmanager",
     "term",
     "texteditor",
+    "update",
     "updater",
 ];
 
@@ -95,15 +103,22 @@ fn glance(name: &str) -> String {
         })
         .collect();
     let folded = folded.replace("rn", "m").replace("vv", "w");
+    let folded = folded.replace("cl", "d");
     match folded.strip_suffix('s') {
         Some(one) if one.len() > 2 => one.to_string(),
         _ => folded,
     }
 }
 
+/// Whether `name` starts or ends with the product's: `kaii`, `my-ka1`.
+fn says_kai(name: &str) -> bool {
+    let name = name.replace('-', "").replace('1', "i").replace('4', "a");
+    name.starts_with("kai") || name.ends_with("kai")
+}
+
 /// Whether an app built here may be called `name`: a package's name that no
 /// one could take for a `planned` service or its program, a system window, a
-/// built-in agent or a goal.
+/// built-in agent, a goal or Kai.
 fn may_be_called<'a>(name: &str, planned: impl Iterator<Item = &'a ServiceSpec>) -> bool {
     let plain = |name: &'a str| name.strip_suffix("-window").unwrap_or(name);
     let own = planned
@@ -113,23 +128,25 @@ fn may_be_called<'a>(name: &str, planned: impl Iterator<Item = &'a ServiceSpec>)
         .chain(kabi::handle::agent::BUILTIN.map(|(agent, ..)| agent))
         .map(glance)
         .collect::<Vec<_>>();
-    // `notes-2` and `notes-app` are read as Notes too.
+    // `notes-2`, `notes-app` and `notesapp` are read as Notes too.
     let short = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-');
-    let short = short.strip_suffix("-app").unwrap_or(short);
+    let short = short.strip_suffix("app").unwrap_or(short);
     kabi::pkgname::is_valid(name)
         && !name.ends_with("-window")
-        && !["kai-", "goal-", "agent-"]
+        && !["goal-", "agent-"].iter().any(|own| name.starts_with(own))
+        && ![name, short]
             .iter()
-            .any(|own| name.starts_with(own))
-        && ![name, short].map(glance).iter().any(|g| own.contains(g))
+            .any(|name| says_kai(name) || own.contains(&glance(name)))
 }
 
 /// Where `pkg` may start app `name` from its `local` repository: the index of
-/// its own `start=pkg` line, as any package's ([`check_run_name`]), or of the
-/// app already on the `start=local` line, or `None`: a new one there, if the
-/// plan has that `line`. A `run` that does not say `local` never gets here, so
-/// a repository's package never runs on the line. With no name: whether any
-/// app built here could run.
+/// the app already on the `start=local` line, or `None`: a new one there, if
+/// the plan has that `line`. With the line it runs there or not at all: a
+/// name on a `start=pkg` line is the repository's, whose rights are not an
+/// app's built here. Only a plan without the line starts it on a `start=pkg`
+/// line of its own name ([`check_run_name`]). A `run` that does not say
+/// `local` never gets here, so a repository's package never runs on the line.
+/// With no name: whether any app built here could run.
 pub fn check_run_local(
     name: &str,
     line: bool,
@@ -138,7 +155,7 @@ pub fn check_run_local(
 ) -> Result<Option<usize>, &'static str> {
     match check_run_name(name, services, caller) {
         Err(NOT_PLANNED) => {}
-        Err(NOT_FROM_PKG) if line => return Err(RESERVED),
+        Ok(_) | Err(NOT_FROM_PKG) if line => return Err(RESERVED),
         checked => return checked.map(Some),
     }
     let at = services.iter().position(|(spec, _)| spec.name == name);
@@ -363,18 +380,26 @@ mod tests {
             "note",
             "notes-2",
             "notes-app",
+            "notesapp",
             "n0tes",
             "notes-window",
             "editor",
             "ed1tor",
+            "eclitor",
             "models",
             "desktop",
             "desk-top",
+            "clesktop",
             "term",
             "terminal",
             "terrninal",
             "kai",
             "kai-timer",
+            "kaii",
+            "kaiapp",
+            "ka12",
+            "ask-kai",
+            "my-kai-app",
             "goal",
             "goal-1",
             "goals",
@@ -386,7 +411,13 @@ mod tests {
             "kernel",
             "kernel-ai",
             "kaios",
+            "update",
+            "updates",
             "updater",
+            "consent",
+            "permission",
+            "security",
+            "allow",
         ] {
             assert_eq!(asked(name, &held, PKG), Err(RESERVED), "{name}");
         }
@@ -399,12 +430,31 @@ mod tests {
             "timer2",
             "index-cards",
             "note-taker",
-            "kaimono",
+            "clock",
+            "kalender",
+            "whatsapp",
             "goalie",
         ] {
             assert_eq!(asked(name, &held, PKG), Ok(None), "{name}");
         }
         assert_eq!(asked("timer", &held, PKG), Ok(Some(held.len() - 1)));
+    }
+
+    /// Its rights are another line's: only a `withdraw`, or a plan that has no
+    /// line for apps built here, finds the app there.
+    #[test]
+    fn a_name_on_a_packages_own_line_is_refused_beside_the_line() {
+        let shipped = kabi::plan::system::plan("llm caps=serve+net+model", true);
+        let own = "weather program=comphost caps=serve+component start=pkg";
+        let plan = parse_plan(&format!("{shipped}\n{own}"));
+        assert_eq!(plan.errors, Vec::<String>::new());
+        let held = held(&plan, &[]);
+        assert_eq!(asked("weather", &held, PKG), Err(RESERVED));
+        let at = held.iter().position(|s| s.name == "weather");
+        let pid = |spec: &ServiceSpec| (spec.name == "pkg").then_some(PKG);
+        let held: Vec<_> = held.iter().map(|spec| (spec, pid(spec))).collect();
+        assert_eq!(check_run_local("weather", false, &held, PKG), Ok(at));
+        assert!(at.is_some());
     }
 
     #[test]
