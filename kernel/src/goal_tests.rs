@@ -37,7 +37,7 @@
 //! Every key is the case's own (`claim_tests::type_keys`), as `desk-sends`
 //! types; the host sends none.
 
-use crate::agent_desk_tests::{START, TERM_TITLE, click, printed, wait};
+use crate::agent_desk_tests::{START, TERM_OPENED, TERM_TITLE, click, printed, wait};
 use crate::claim_tests::{type_keys, type_text};
 use crate::display::claim;
 use crate::files_tests::ask;
@@ -165,7 +165,7 @@ fn open_terminal(at: &mut (i32, i32)) -> Result<(), &'static str> {
             && !process::named("term").is_empty()
             && !process::named("goals").is_empty()
     })?;
-    printed(CASE, "term: opened its window")?;
+    printed(CASE, TERM_OPENED)?;
     click(at, TERM_TITLE);
     wait(
         CASE,

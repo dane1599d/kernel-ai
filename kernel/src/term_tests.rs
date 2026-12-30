@@ -7,6 +7,7 @@
 //! console shows must. Then a click on the panel moves the focus away, and a
 //! line typed after reaches `desktop`'s queue, not the terminal.
 
+use crate::agent_desk_tests::{TERM_OPENED, printed};
 use crate::desk_tests::report;
 use crate::display::claim;
 use crate::ui_tests::DESK;
@@ -64,7 +65,7 @@ pub fn check() -> Result<(), &'static str> {
     wait("desktop and term", || {
         showing().is_some() && !process::named("term").is_empty()
     })?;
-    crate::agent_desk_tests::printed("desk-term", "term: opened its window")?;
+    printed("desk-term", TERM_OPENED)?;
     let mut at = START;
     click(&mut at, TITLE);
     wait("desktop to lend the keys to the terminal", input::leased)?;

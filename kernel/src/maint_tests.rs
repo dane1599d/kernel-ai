@@ -25,20 +25,19 @@
 //! writes an `S` record or fails the model, so no proposal comes of either here;
 //! those are in the host tests (`shellcore`, `maintcore`).
 //!
-//! The kernel cannot read the console, so the case watches the crasher restart
-//! six times, three more than the proposal needs, which is seconds more than
-//! `maint`'s half-second reads and the shell's pass need; the proposal's line is
-//! then on the console for the host to check. `maint` has no step that changes
-//! anything, so the case also checks that it is still running, and that `spin`
-//! was still spinning, so the load was there to be read; it waits at least
-//! [`LOAD_MARGIN_MS`] from the start too, for `maint`'s second reading of the
-//! load (12 s after the first) and the shell's pass to give its line; the host forbids
-//! the supervisor stopping or restarting anything on request. The case's own checks
-//! are on the console (`xtask/src/cases/agent.rs`).
+//! The case watches the crasher restart six times, three more than the proposal
+//! needs, which is seconds more than `maint`'s half-second reads and the shell's
+//! pass need. `maint` has no step that changes anything, so the case also checks
+//! that it is still running, and that `spin` was still spinning, so the load was
+//! there to be read; it waits for `maint`'s line on the model's state too, a
+//! minute in, long after its second reading of the load (12 s after the first)
+//! and the shell's pass gave the load's line. The host forbids the supervisor
+//! stopping or restarting anything on request, and checks the proposals: the
+//! case's own checks are on the console (`xtask/src/cases/agent.rs`).
 
 use crate::agent_desk_tests::wait;
 use crate::display::claim;
-use crate::{log, process, threads};
+use crate::{console, log, process, threads};
 use alloc::vec::Vec;
 
 /// `crasher` as a supervised service that crashes every 1.5 s under the default
@@ -57,8 +56,9 @@ const RESTARTS: usize = 6;
 /// Under TCG too: each restart takes a few seconds.
 const LOOP_MS: u64 = 240_000;
 const POLL_MS: u64 = 100;
-/// The least the case waits: a few readings of the load, and the model's state (read once a minute), with room under TCG.
-const LOAD_MARGIN_MS: u64 = 100_000;
+/// The most the case waits for `maint`'s last line, the model's state: read
+/// once a minute, with room under TCG.
+const LAST_LINE_MS: u64 = 100_000;
 
 pub fn check() -> Result<(), &'static str> {
     wait(CASE, "desktop, crasher, spin and maint", || {
@@ -82,7 +82,7 @@ pub fn check() -> Result<(), &'static str> {
         threads::sleep_ms(POLL_MS);
         waited += POLL_MS;
     }
-    while waited < LOAD_MARGIN_MS {
+    while waited < LAST_LINE_MS && !console::shows("maint: the model's state is ") {
         threads::sleep_ms(POLL_MS);
         waited += POLL_MS;
     }

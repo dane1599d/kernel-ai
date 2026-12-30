@@ -26,7 +26,7 @@
 //! its prefix and zeroed past it) is host-tested alone
 //! (`llmproto/src/local/forget.rs`, `infer/src/cache_tests.rs`).
 
-use crate::agent_desk_tests::{START, TERM_TITLE, click, printed, wait};
+use crate::agent_desk_tests::{START, TERM_OPENED, TERM_TITLE, click, printed, wait};
 use crate::app_editor_files_tests::shell;
 use crate::claim_tests::{type_keys, type_text};
 use crate::display::claim;
@@ -136,7 +136,7 @@ pub fn check() -> Result<(), &'static str> {
     wait(CASE, "desktop and term", || {
         claim::showing() && ask_box::alive() && !process::named("term").is_empty()
     })?;
-    printed(CASE, "term: opened its window")?;
+    printed(CASE, TERM_OPENED)?;
     expect(BIKE, "ok Kai will remember that (memory 1)")?;
     log_book_clean("with the memory kept")?;
     expect(ECHO, ECHOED)?;

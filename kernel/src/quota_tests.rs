@@ -11,7 +11,7 @@
 //! 4. `undo` puts the 0 back: `goals` is refused again.
 //! 5. [`LIST`] runs `agent_list`, which shows `goals`' quota.
 
-use crate::agent_desk_tests::{START, TERM_TITLE, click, printed, wait};
+use crate::agent_desk_tests::{START, TERM_OPENED, TERM_TITLE, click, printed, wait};
 use crate::app_editor_files_tests::shell;
 use crate::claim_tests::{type_keys, type_text};
 use crate::display::claim;
@@ -104,7 +104,7 @@ pub fn check() -> Result<(), &'static str> {
     wait(CASE, "desktop and term", || {
         claim::showing() && ask_box::alive() && !process::named("term").is_empty()
     })?;
-    printed(CASE, "term: opened its window")?;
+    printed(CASE, TERM_OPENED)?;
     expect(LOWER, "ok goals may use 0 tokens a day")?;
     if goals_asks()? != OVER {
         return Err("agent-quota: goals was not refused over its quota");

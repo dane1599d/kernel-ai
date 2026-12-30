@@ -38,7 +38,7 @@
 //! xtask then reads the disk: no tree of the volume, live or any snapshot's,
 //! holds any of the three's words.
 
-use crate::agent_desk_tests::{START, TERM_TITLE, click, printed, wait};
+use crate::agent_desk_tests::{START, TERM_OPENED, TERM_TITLE, click, printed, wait};
 use crate::app_editor_files_tests::shell;
 use crate::claim_tests::{type_keys, type_text};
 use crate::display::claim;
@@ -170,7 +170,7 @@ fn before_all() -> Result<(), &'static str> {
     wait(ALL_CASE, "desktop and term", || {
         claim::showing() && ask_box::alive() && !process::named("term").is_empty()
     })?;
-    printed(ALL_CASE, "term: opened its window")?;
+    printed(ALL_CASE, TERM_OPENED)?;
     for (n, (line, _)) in ALL.iter().enumerate() {
         expect(
             line,

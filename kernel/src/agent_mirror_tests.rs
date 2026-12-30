@@ -19,7 +19,7 @@
 //! 4. Typed again, its Allow installs it, and it runs holding one `NetDest`,
 //!    its manifest's; its `process_stop` asks on the card.
 
-use crate::agent_desk_tests::{START, TERM_TITLE, click, printed, wait};
+use crate::agent_desk_tests::{START, TERM_OPENED, TERM_TITLE, click, printed, wait};
 use crate::app_editor_files_tests::shell;
 use crate::claim_tests::{type_keys, type_text};
 use crate::display::claim;
@@ -174,7 +174,7 @@ pub fn check() -> Result<(), &'static str> {
     wait(CASE, "desktop and term", || {
         claim::showing() && ask_box::alive() && running("term")
     })?;
-    printed(CASE, "term: opened its window")?;
+    printed(CASE, TERM_OPENED)?;
     let mut at = START;
 
     for name in ["agentbad", "agentflip"] {

@@ -85,13 +85,17 @@ pub(crate) fn window_up(case: &str, app: &str) -> Result<(), &'static str> {
     }
 }
 
+/// `desktop`'s line for the window `term` opens with its first call. `term`'s
+/// own goes to the log only, never to the console.
+pub(crate) const TERM_OPENED: &str = "\"Terminal\" opened at ";
+
 /// Waits for `desktop` and for the terminal's window, opened by `term`'s
 /// first call.
 pub(crate) fn terminal_up(case: &str) -> Result<(), &'static str> {
     wait(case, "desktop and term", || {
         claim::showing() && !process::named("term").is_empty()
     })?;
-    printed(case, "term: opened its window")
+    printed(case, TERM_OPENED)
 }
 
 /// Clicks at `to`, moving there from `at`.
