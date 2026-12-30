@@ -28,9 +28,9 @@ pub const PARTITION_MIB: [u64; 4] = installer::PARTITION_MIB;
 /// Volume ids, one per partition, fixed so the image is deterministic.
 const VOLUME_IDS: [u32; 4] = [0x4B41_4931, 0x4B41_4952, 0x4B41_4941, 0x4B41_4942];
 /// The slot disk's default image id, which seeds the disk's and partitions'
-/// GUIDs and `kai-data`'s volume id ([`gpt::unique`]). Every boot case and CI
-/// keep it, so their disks are byte-identical; `release-image --image-id`
-/// (later the installer) gives one image its own.
+/// GUIDs and `kai-data`'s volume id ([`gpt::unique`]). Every boot case's disk
+/// keeps it, so those are byte-identical; a release image's id adds its
+/// `release_seq`, or is `release-image --image-id`'s.
 pub const DISK_NAME: &str = "kernel-ai-slots";
 
 /// ADR 0008 section 3's `limine.conf`. `cmdline` is the dev and test words; an
@@ -403,12 +403,12 @@ fn fill_lines(plan: &Plan) -> Vec<String> {
 
 /// Writes the release disk to `out`: the slot disk with an empty command line
 /// and exactly [`PARTITION_MIB`] (a build whose files do not fit is refused),
-/// then `kai-data` as partition 5, formatted with a fixed volume id, so every
+/// then `kai-data` as partition 5, its volume id made from `image_id`, so every
 /// build of a commit writes the same bytes, and an empty `kai-cache`. `updated`
 /// writes neither: it writes only `kai-a` and `kai-b`. The disk is written a
 /// piece at a time and left sparse where the system allows, never held in
-/// memory. `image_id` seeds its disk, partition and `kai-data` volume GUIDs
-/// ([`DISK_NAME`] for CI's). Its size.
+/// memory. `image_id` seeds its disk, partition and `kai-data` volume GUIDs.
+/// Its size.
 pub fn build_release(
     esp: &Path,
     out: &Path,
@@ -624,7 +624,7 @@ mod tests {
             parts[0].first * 512,
             (parts[3].last + 1) * 512
         ));
-        // CI's default id is today's fixed seed: its GUIDs come from the same
+        // The boot cases' id is a fixed seed: its GUIDs come from the same
         // labels as before per-image ids.
         assert_eq!(
             gpt::unique(DISK_NAME, "disk"),
