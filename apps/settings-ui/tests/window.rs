@@ -7,11 +7,17 @@ use comp_settings::files::Apps;
 use comp_settings::{About, Intent, NetLine, Page, RuleLine, RuleRef, Settings};
 use comp_settings_ui::{
     APP_LIST, Change, END, Entry, KEEP, LEGIBLE, NET_REVOKE, PROFILES, REMOVE, RESTORE, REVOKE,
-    SIZE, START, TABS, THEME, View, WINDOW_ON, ZONE, build, clock, diff, on_ui, redraw, zone_label,
+    SIZE, START, TABS, THEME, View, WINDOW_ON, ZONE, build, clock, diff, on_ui, zone_label,
 };
+use comp_ui_bind::Shown;
+use uihost::Host;
+use uikit::a11y::Action;
 use uikit::layout::FixedAdvance;
 use uikit::widget::{UiEvent, Value, Widget};
 use uikit::window::Window;
+
+#[path = "../../../testkit/uihost.rs"]
+mod uihost;
 
 const GRANTS: &str = "notes\tnotes_add\tallowed\nbrowser\tnet_fetch\tallowed\n";
 
@@ -372,25 +378,32 @@ fn a_second_press_after_a_rule_is_removed_never_names_another_rule() {
 }
 
 /// `uikit` moves a slider or a toggle itself; when the model does not follow,
-/// the next draw puts the control back to what the model holds.
+/// the next draw puts the control back to what the model holds, once.
 #[test]
 fn a_refused_change_puts_the_control_back() {
     let mut s = settings();
     s.updates.restart_window = Some((120, 300));
     let mut view = View::page(4);
-    let old = build(&s, &mut view);
-    let (draw, intent) = on_ui(&s, &mut view, &UiEvent::Changed(START, Value::Number(300)));
-    assert!(draw && intent.is_none());
-    let new = build(&s, &mut view);
-    let changes = redraw(&old, &new, &mut view);
-    assert!(
-        changes
-            .iter()
-            .any(|c| matches!(c, Change::Put(e) if e.id == START && e.widget == old.iter().find(|o| o.id == START).unwrap().widget)),
-        "{changes:?}"
-    );
-    // Only once: the draw after that sends nothing.
-    assert!(redraw(&new, &build(&s, &mut view), &mut view).is_empty());
+    let (mut window, mut shown) = (Window::new("Settings", SIZE.0, SIZE.1), Shown::new());
+    let draw = |shown: &mut Shown, window: &mut Window, view: &mut View| {
+        let mut host = Host::of(window);
+        shown
+            .present(&mut host, "Settings", SIZE, build(&s, view))
+            .unwrap();
+        host.sent
+    };
+    let first = draw(&mut shown, &mut window, &mut view);
+    // The end of the window: a start there would leave it empty.
+    let moved = Some(Value::Number(300));
+    let events = window.act(START, Action::SetValue, moved, &FixedAdvance);
+    for event in events.unwrap() {
+        shown.heard(&event);
+        assert_eq!(on_ui(&s, &mut view, &event), (true, None));
+    }
+    let put = draw(&mut shown, &mut window, &mut view);
+    assert_eq!(put.len(), 1, "{put:?}");
+    assert!(first.contains(&put[0]) && matches!(&put[0], Change::Put(e) if e.id == START));
+    assert!(draw(&mut shown, &mut window, &mut view).is_empty());
 }
 
 #[test]

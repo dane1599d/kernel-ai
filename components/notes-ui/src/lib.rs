@@ -1,7 +1,7 @@
 //! Notes' window on `kai:ui` (ADR 0005 section 4): a search field, the list of
 //! notes and the editor, built as a `uikit` tree. The tree is rebuilt whole from
-//! the state after each event and [`diff`]ed against the last one, so only what
-//! changed goes to the host. The actions in `kai.actions` are unchanged: "New
+//! the state after each event, and `comp_ui_bind::Shown` sends the host only what
+//! changed. The actions in `kai.actions` are unchanged: "New
 //! note" is bound to `notes_add`, so the agent sees the same words and tier.
 //! It is its own crate so the source the edit loop changes, and the bundle it
 //! builds in the OS, stay as they are.
@@ -14,8 +14,10 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use comp_notes::{Actions, Notes, state};
+pub use comp_ui_bind::tree::{Change, Entry, diff};
+use comp_ui_bind::tree::{column, entry, label, wide};
 use uikit::style::{Tone, TypeStyle};
-use uikit::widget::{Axis, Insets, Layout, NodeId, ROOT, Size, TextField, UiEvent, Value, Widget};
+use uikit::widget::{Axis, Layout, NodeId, ROOT, TextField, UiEvent, Value, Widget};
 
 pub const SPLIT: NodeId = 1;
 pub const SIDE: NodeId = 2;
@@ -50,22 +52,6 @@ pub struct View {
     pub delete_asked: Option<(u32, u64)>,
 }
 
-/// One node of the tree: its id, its parent, its layout and its widget.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Entry {
-    pub id: NodeId,
-    pub parent: NodeId,
-    pub layout: Layout,
-    pub widget: Widget,
-}
-
-/// A change to send through `kai:ui/view`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Change {
-    Put(Entry),
-    Remove(NodeId),
-}
-
 /// Whether `note` matches the search: every word of it, ignoring ASCII case.
 fn matches(text: &str, search: &str) -> bool {
     let text = text.to_ascii_lowercase();
@@ -95,34 +81,6 @@ fn counted(n: u32, noun: &str) -> String {
         1 => format!("1 {noun}"),
         _ => format!("{n} {noun}s"),
     }
-}
-
-fn entry(id: NodeId, parent: NodeId, layout: Layout, widget: Widget) -> Entry {
-    Entry {
-        id,
-        parent,
-        layout,
-        widget,
-    }
-}
-
-fn column(pad: u16, gap: u16) -> Layout {
-    Layout {
-        padding: Insets::all(pad),
-        gap,
-        ..Layout::FILL
-    }
-}
-
-fn wide() -> Layout {
-    Layout {
-        width: Size::Fill(1),
-        ..Layout::FIT
-    }
-}
-
-fn label(text: String, style: TypeStyle, tone: Tone) -> Widget {
-    Widget::Label { text, style, tone }
 }
 
 /// The whole tree for this state and view, parents before children.
@@ -179,7 +137,7 @@ pub fn build(notes: &Notes, view: &View) -> Vec<Entry> {
         ),
     ];
     for (i, n) in shown.iter().enumerate() {
-        let item = label(title(&n.text), TypeStyle::Body, Tone::Normal);
+        let item = label(&title(&n.text), TypeStyle::Body, Tone::Normal);
         tree.push(entry(ITEM + i as u32, LIST, wide(), item));
     }
     tree.push(entry(
@@ -208,7 +166,7 @@ pub fn build(notes: &Notes, view: &View) -> Vec<Entry> {
             EDITOR,
             MAIN,
             Layout::FILL,
-            label(String::from("No note open"), TypeStyle::Body, Tone::Dim),
+            label("No note open", TypeStyle::Body, Tone::Dim),
         ),
     });
     if open {
@@ -243,63 +201,9 @@ pub fn build(notes: &Notes, view: &View) -> Vec<Entry> {
         STATUS,
         MAIN,
         wide(),
-        label(status, TypeStyle::Small, Tone::Muted),
+        label(&status, TypeStyle::Small, Tone::Muted),
     ));
     tree
-}
-
-/// The changes that turn `old` into `new`: removes for nodes that left (only the
-/// top of each removed subtree), then puts for new and changed nodes, parents
-/// first. A put of a node the host does not hold appends it to its parent, so a
-/// node that moved parent, or whose widget can no longer hold its children, is
-/// removed and put again, and so is every later sibling, to keep their order.
-pub fn diff(old: &[Entry], new: &[Entry]) -> Vec<Change> {
-    let find = |tree: &[Entry], id: NodeId| tree.iter().find(|e| e.id == id).cloned();
-    let kids = |tree: &[Entry], id: NodeId| tree.iter().filter(|e| e.parent == id).count();
-    let replaced = |e: &Entry| {
-        find(new, e.id)
-            .is_some_and(|n| n.parent != e.parent || n.widget.max_children() < kids(old, e.id))
-    };
-    let mut gone: Vec<NodeId> = Vec::new();
-    loop {
-        let before = gone.len();
-        // `old` lists parents before children, so a removed node's children go with it.
-        for e in old {
-            if !gone.contains(&e.id)
-                && (find(new, e.id).is_none() || replaced(e) || gone.contains(&e.parent))
-            {
-                gone.push(e.id);
-            }
-        }
-        // Once a parent's child is appended, every later kept sibling is appended too.
-        let mut appending: Vec<NodeId> = Vec::new();
-        for e in new {
-            let kept = old.iter().any(|o| o.id == e.id) && !gone.contains(&e.id);
-            if !kept {
-                appending.push(e.parent);
-            } else if appending.contains(&e.parent) {
-                gone.push(e.id);
-            }
-        }
-        if gone.len() == before {
-            break;
-        }
-    }
-    let mut out: Vec<Change> = gone
-        .iter()
-        .filter(|&&id| {
-            let parent = find(old, id).map_or(ROOT, |e| e.parent);
-            !gone.contains(&parent)
-        })
-        .map(|&id| Change::Remove(id))
-        .collect();
-    for e in new {
-        let same = find(old, e.id).filter(|o| !gone.contains(&o.id));
-        if same.as_ref() != Some(e) {
-            out.push(Change::Put(e.clone()));
-        }
-    }
-    out
 }
 
 /// Replaces a note's text from the editor; false if it is gone or the state

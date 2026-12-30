@@ -113,7 +113,7 @@ pub const NOTES_RECIPE: Recipe = Recipe {
 pub const NOTES_WINDOW_RECIPE: Recipe = Recipe {
     component: "notes-window",
     krate: "comp-notes-window",
-    dirs: &[WINDOW, NOTES_UI, NOTES],
+    dirs: &[WINDOW, NOTES_UI, NOTES, "apps/ui-bind"],
     feature: None,
     wit: &[WINDOW_WIT, "wit/kai-ui", NOTES_WIT],
 };

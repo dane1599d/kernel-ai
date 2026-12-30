@@ -6,82 +6,75 @@
 
 use comp_settings::files::Appearance;
 use comp_settings::{Intent, Page, RuleLine, RuleRef, Settings};
-use comp_settings_ui::{
-    Change, DEFAULT_WINDOW, Entry, SIZE, View, WINDOW_ON, build, diff, on_ui, redraw,
-};
+use comp_settings_ui::{DEFAULT_WINDOW, SIZE, View, WINDOW_ON, build, on_ui};
+use comp_ui_bind::Shown;
+use uihost::Host;
 use uikit::input::{Input, Key, Mods};
 use uikit::layout::FixedAdvance;
 use uikit::window::Window;
+
+#[path = "../../../testkit/uihost.rs"]
+mod uihost;
 
 /// A window and the model behind it, as the component keeps them.
 struct Keyed {
     settings: Settings,
     view: View,
     window: Window,
-    tree: Vec<Entry>,
+    shown: Shown,
 }
 
 impl Keyed {
     fn new(settings: Settings) -> Self {
-        let mut view = View::default();
-        let tree = build(&settings, &mut view);
-        let mut window = Window::new("Settings", SIZE.0, SIZE.1);
-        for e in &tree {
-            window
-                .put(e.id, e.parent, e.layout, e.widget.clone())
-                .unwrap();
-        }
-        window.commit(&FixedAdvance);
-        Keyed {
+        let mut w = Keyed {
             settings,
-            view,
-            window,
-            tree,
-        }
+            view: View::default(),
+            window: Window::new("Settings", SIZE.0, SIZE.1),
+            shown: Shown::new(),
+        };
+        w.draw();
+        w
+    }
+
+    /// Draws the page; how many changes that sent.
+    fn draw(&mut self) -> usize {
+        let mut host = Host::of(&mut self.window);
+        let tree = build(&self.settings, &mut self.view);
+        self.shown
+            .present(&mut host, "Settings", SIZE, tree)
+            .unwrap();
+        host.sent.len()
     }
 
     /// The model takes `intent` (the OS said it was done) and the page is drawn.
     fn apply(&mut self, intent: &Intent) {
         self.settings.applied(intent);
-        let next = build(&self.settings, &mut self.view);
-        for change in redraw(&self.tree, &next, &mut self.view) {
-            match change {
-                Change::Put(e) => self.window.put(e.id, e.parent, e.layout, e.widget).unwrap(),
-                Change::Remove(id) => self.window.remove(id).unwrap(),
-            }
-        }
-        self.tree = next;
-        self.window.commit(&FixedAdvance);
+        self.draw();
     }
 
     /// One key press and release; what the model is asked to do because of it.
     fn key(&mut self, key: Key) -> Vec<Intent> {
+        self.input(key, "")
+    }
+
+    fn input(&mut self, key: Key, text: &str) -> Vec<Intent> {
         let mut intents = Vec::new();
         let ev = Input::Key {
             key,
             down: true,
             mods: Mods::default(),
-            text: String::new(),
+            text: text.into(),
         };
         for event in self.window.input(ev, &FixedAdvance) {
+            self.shown.heard(&event);
             let (draw, intent) = on_ui(&self.settings, &mut self.view, &event);
             intents.extend(intent);
             if draw {
-                let next = build(&self.settings, &mut self.view);
-                for change in redraw(&self.tree, &next, &mut self.view) {
-                    match change {
-                        Change::Put(e) => {
-                            self.window.put(e.id, e.parent, e.layout, e.widget).unwrap()
-                        }
-                        Change::Remove(id) => self.window.remove(id).unwrap(),
-                    }
-                }
-                self.tree = next;
-                self.window.commit(&FixedAdvance);
+                self.draw();
             }
         }
-        // Nothing but the keys drew it, so the diff to a fresh build is empty.
-        assert!(diff(&self.tree, &build(&self.settings, &mut self.view)).is_empty());
+        // Nothing but the keys drew it, so another draw sends nothing.
+        assert_eq!(self.draw(), 0);
         intents
     }
 }
@@ -116,7 +109,7 @@ fn the_restart_window_is_set_from_its_page_by_keys() {
         assert!(w.key(Key::Right).is_empty());
     }
     assert_eq!(w.view.page, at);
-    assert!(w.tree.iter().any(|e| e.id == WINDOW_ON));
+    assert!(w.shown.holds(WINDOW_ON));
     // Tab to the switch and press it.
     w.key(Key::Tab);
     let intents = w.key(Key::Space);
@@ -323,38 +316,15 @@ fn the_net_grant_cases_keys_revoke_the_first_network_grant() {
     assert_eq!(sent, [Intent::RevokeNet(4)]);
 }
 
-/// A key that types `c` into the focused field, as the OS sends one.
+/// Types `text` into the focused field, as the OS sends its keys.
 fn typed(w: &mut Keyed, text: &str) -> Vec<Intent> {
-    let mut intents = Vec::new();
-    for c in text.chars() {
-        let key = if c == ' ' {
-            Key::Space
-        } else {
-            Key::Other(0x04)
-        };
-        let ev = Input::Key {
-            key,
-            down: true,
-            mods: Mods::default(),
-            text: String::from(c),
-        };
-        for event in w.window.input(ev, &FixedAdvance) {
-            let (draw, intent) = on_ui(&w.settings, &mut w.view, &event);
-            intents.extend(intent);
-            if draw {
-                let next = build(&w.settings, &mut w.view);
-                for change in redraw(&w.tree, &next, &mut w.view) {
-                    match change {
-                        Change::Put(e) => w.window.put(e.id, e.parent, e.layout, e.widget).unwrap(),
-                        Change::Remove(id) => w.window.remove(id).unwrap(),
-                    }
-                }
-                w.tree = next;
-                w.window.commit(&FixedAdvance);
-            }
-        }
-    }
-    intents
+    let key = |c| match c {
+        ' ' => Key::Space,
+        _ => Key::Other(0x04),
+    };
+    text.chars()
+        .flat_map(|c| w.input(key(c), &c.to_string()))
+        .collect()
 }
 
 /// The keys the `mem-settings` boot case sends on "What Kernel AI
