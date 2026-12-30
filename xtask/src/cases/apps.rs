@@ -105,7 +105,8 @@ pub(super) const CASES: &[TestCase] = &[
     // each state, and `undo` puts both back. The OS's rows run at once (a move and
     // a trash have an undo, so they do not ask); the log shows each change. Then a
     // move and an `undo` made outside the window show in it with no one asking it
-    // (the OS's notice that the files changed).
+    // (the OS's notice that the files changed). Last, a click on Open has the Editor
+    // show the file: it reads it with no person's mark, and takes the focus.
     TestCase {
         expect: &[
             "app-files: the Files window lists the file the agent made",
@@ -115,6 +116,9 @@ pub(super) const CASES: &[TestCase] = &[
             "app-files: the window went to a second folder and came back to the home folder",
             "app-files: after a move the window listed plan.txt on its own, with no files_reveal",
             "app-files: after undo the window listed notes.txt on its own, with no files_reveal",
+            "comphost: files: read /home/user/notes.txt (person false) answered 5 bytes",
+            "desktop: window 2 has focus",
+            "app-files: a click on Open showed notes.txt in the Editor",
             "app-files: the agent made, moved and trashed a file at once, the Files window showed each state and a second folder, and undo put each back; the log showed each change and each undo",
         ],
         data: Some(DATA),

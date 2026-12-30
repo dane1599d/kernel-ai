@@ -120,13 +120,38 @@ fn a_folder_previews_its_names_and_opens_on_open() {
 }
 
 #[test]
-fn opening_a_file_does_nothing_and_a_missing_folder_says_why() {
+fn open_on_a_file_asks_the_os_and_only_a_reason_for_the_person_shows() {
     let mut app = App::with("notes.txt\ndocs/\n");
     app.files.select(&mut app.os, "notes.txt").unwrap();
-    let before = app.os.calls.len();
-    app.files.open_selected(&mut app.os);
-    assert_eq!(app.os.calls.len(), before);
+    app.answer(Ok("hi"));
+    let shown = app.files.preview().clone();
+    let press = |app: &mut App| {
+        app.files.open_selected(&mut app.os);
+        assert_eq!(app.last(), r#"shell_edit {path: "notes.txt"}"#);
+        assert!(!app.files.busy());
+    };
 
+    // Not a person's press: the window, which the AI reads, stays as it was.
+    press(&mut app);
+    let refused = "shell_edit runs only for a key or click in the Files window in front";
+    assert!(!app.answer(Err(refused)));
+    assert_eq!(app.files.status(), &Status::Ready);
+    assert_eq!(app.files.preview(), &shown);
+    assert_eq!(app.files.selected(), Some("notes.txt"));
+
+    press(&mut app);
+    assert!(app.answer(Err("Not opened: it is not text")));
+    let why = Status::Failed("Not opened: it is not text".into());
+    assert_eq!(app.files.status(), &why);
+
+    press(&mut app);
+    assert!(app.answer(Ok("opened")));
+    assert_eq!(app.files.status(), &Status::Ready);
+}
+
+#[test]
+fn a_missing_folder_says_why() {
+    let mut app = App::with("docs/\n");
     app.files.select(&mut app.os, "docs").unwrap();
     app.files.open_selected(&mut app.os);
     assert!(app.answer(Err("docs: not found")));

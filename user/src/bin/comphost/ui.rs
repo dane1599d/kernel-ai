@@ -390,15 +390,15 @@ impl Ui {
         for (app, input) in inputs {
             // Typed input is a transaction too: what the app saves or asks for
             // because of it is kept like an action call's.
-            // Its effects go as the person's only from an instance granted
-            // `shell_line`: the image's own Terminal, never another app, an
-            // upload or a package swapped in under its name.
-            let mut granted = false;
+            // Its effects go as the person's only if the instance's grants say so.
+            let mut grants = wasmhost::Grants::default();
             let performed = serve_shown(host, |core| {
-                granted = core.grants().shell_line;
-                core.ui_input(app, input)
+                grants = core.grants();
+                core.ui_input(app, input.clone())
             });
-            self.forward(performed, granted);
+            let user = |p: &Performed| grants.sends_as_person(&input, &p.txn);
+            let user = performed.as_ref().is_some_and(user);
+            self.forward(performed, user);
         }
         if typed {
             self.pump(host);
@@ -414,9 +414,9 @@ impl Ui {
 
     /// Sends what the app's transaction queued to `desktop`, for the shell to
     /// run; `desktop` knows which app this is from the kernel, not from us.
-    /// `user` is true only for a transaction a person's key or click caused
-    /// (`ui_input`) in an instance granted `shell_line`: never a close, a
-    /// reply, an `ui_act` from the agent or a call, nor another app's input.
+    /// `user` is true only for a transaction a person's input caused
+    /// (`ui_input`), where [`wasmhost::Grants::sends_as_person`] says so: never
+    /// a close, a reply, an `ui_act` from the agent or a call.
     pub(crate) fn forward(&mut self, performed: Option<Performed>, user: bool) {
         let Some(performed) = performed.filter(|p| !p.is_empty()) else {
             return;

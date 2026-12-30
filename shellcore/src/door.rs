@@ -15,17 +15,26 @@
 //! refused when the user withheld the row from the app. Reads and writes are the
 //! rows' own tiers: `fs_read`, `fs_write` and `fs_create` run at once, local and
 //! undoable, as for an app's effects.
+//!
+//! Files' Open on a file goes through here too: the shell reads it as the
+//! editor would, then asks the editor to show it ([`Shell::open_for_files`]).
 
 use crate::actions::How;
 use crate::actlog::{Form, State};
+use crate::appline::only_text;
 use crate::ccbuild::Asker;
 use crate::grants;
 use crate::script::{Checked, file_done, home_path};
+use crate::ui::{UiCall, Window, windows};
 use crate::{FsChange, FsRead, Shell};
 use agentabi::Tier;
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use appabi::{Ty, Val, wave};
+use kabi::live::{FILES_APP, SHELL_EDIT};
+use livecore::call::{CALL_HEADER, Reply};
 use sha2::{Digest, Sha256};
 
 /// The one app that may use the door: the plan line's name.
@@ -205,6 +214,75 @@ impl Shell {
             reply.text
         ))
     }
+}
+
+/// Why a `shell_edit` is not taken. It starts with the effect's name, by which
+/// Files knows that it is not for the person and shows nothing.
+const NOT_IN_FILES: &str = "shell_edit runs only for a key or click in the Files window in front";
+
+impl Shell {
+    /// Files' Open on a file: the editor, started if it is closed, shows it and
+    /// comes to the front, unless it holds unsaved text. Only for [`FILES_APP`],
+    /// for a person's key or click there (`user`), and while its window has the
+    /// focus: a click that waited behind a line takes the front from nothing the
+    /// person went on to. Files gets `opened`, or one sentence for the person.
+    ///
+    /// The file is read here first, with the editor's own right, because the
+    /// editor starts a new file at a path that is not there.
+    pub(crate) fn open_for_files(
+        &mut self,
+        app: &str,
+        args: &str,
+        user: bool,
+    ) -> Result<String, String> {
+        let mine = |open: Vec<Window>| open.iter().any(|w| w.focused && w.app == app);
+        if app != FILES_APP || !user || !windows(self.host.as_ref()).is_ok_and(mine) {
+            return Err(String::from(NOT_IN_FILES));
+        }
+        let path = only_text(SHELL_EDIT, "path", args)?;
+        livecore::artifact::valid_path(&path)
+            .map_err(|why| format!("Not opened: the Editor does not take that name: {why}"))?;
+        let path = format!("/home/user/{path}");
+        self.door_read(DOOR_APP, &path)
+            .map_err(|why| not_opened(&why))?;
+        // The call `editor_open_file` makes.
+        let path = wave::print(&Val::String(path), &Ty::String)?;
+        let request = format!(
+            "{CALL_HEADER}\nfunc app:editor/actions@1.0.0#open-file\nargs {{path: {path}}}\n"
+        );
+        let text = Some(Box::new(Ty::String));
+        let said = self.host.app_call(DOOR_APP, &request).and_then(|reply| {
+            let result = Reply::parse(&reply)?.result.unwrap_or_default();
+            wave::parse(&result, &Ty::Result(text.clone(), text))
+        });
+        match &said {
+            Ok(Val::Result(Ok(_))) => {}
+            Ok(Val::Result(Err(Some(why)))) if let Val::String(why) = &**why => {
+                return Err(format!("The Editor says: {why}"));
+            }
+            _ => return Err(String::from("Not opened: the Editor did not answer")),
+        }
+        let open = UiCall::Open {
+            app: String::from(DOOR_APP),
+            arg: None,
+            person: true,
+        };
+        match self.host.ui(&open) {
+            Ok(_) => Ok(String::from("opened")),
+            Err(why) => Err(format!("The Editor has it, but did not come up: {why}")),
+        }
+    }
+}
+
+/// Why [`Shell::door_read`] gave no file, for the person at Files.
+pub(crate) fn not_opened(why: &str) -> String {
+    let said = match why {
+        _ if why.starts_with("missing") => "it is not there any more",
+        _ if why.contains("not text") => "it is not text",
+        _ if why.contains(" KiB") => "it is too big for the Editor",
+        _ => "the Editor cannot read it",
+    };
+    format!("Not opened: {said}")
 }
 
 /// A refusal from the file service in the person's words. A path that is not

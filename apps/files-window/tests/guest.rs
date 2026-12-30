@@ -6,7 +6,7 @@
 //! --profile component` has not run (CI runs it first).
 
 use appabi::{Func, Ty, Val};
-use comp_files_ui::{LIST, MOVE, NAME, RESTORE, TRASH, UP};
+use comp_files_ui::{LIST, MOVE, NAME, OPEN, RESTORE, TRASH, UP};
 use livecore::Instance;
 use livecore::txn::{Effect, Inputs, Storage, Txn};
 use uikit::a11y::Action;
@@ -131,6 +131,14 @@ fn the_files_guest_lists_previews_and_asks_the_os_for_its_changes() {
     let (_, f) = frame(&mut g);
     assert!(names(&f).contains(&String::from("milk")));
 
+    // Open asks for the Editor, and for nothing else beside it: comphost takes
+    // only that lone effect as the person's.
+    let (_, txn) = call(&mut g, |g| {
+        g.ui_events(w, &[UiEvent::Pressed(OPEN)]).unwrap()
+    });
+    assert_eq!(effects(&txn), [r#"shell_edit {path: "notes.txt"}"#]);
+    done(&mut g, 3, Ok("opened"));
+
     // Typing a new name and pressing Move asks for fs_move; a refusal shows.
     let (_, txn) = call(&mut g, |g| {
         g.ui_events(
@@ -146,7 +154,7 @@ fn the_files_guest_lists_previews_and_asks_the_os_for_its_changes() {
         effects(&txn),
         [r#"fs_move {from: "notes.txt", to: "list.txt"}"#]
     );
-    done(&mut g, 3, Err("the disk is full"));
+    done(&mut g, 4, Err("the disk is full"));
     let (_, f) = frame(&mut g);
     assert!(names(&f).contains(&String::from("the disk is full")));
 
@@ -155,8 +163,8 @@ fn the_files_guest_lists_previews_and_asks_the_os_for_its_changes() {
         g.ui_events(w, &[UiEvent::Pressed(TRASH)]).unwrap()
     });
     assert_eq!(effects(&txn), [r#"fs_trash {path: "notes.txt"}"#]);
-    assert_eq!(done(&mut g, 4, Ok("")), [r#"fs_list {path: ""}"#]);
-    done(&mut g, 5, Ok("docs/\nphoto.png"));
+    assert_eq!(done(&mut g, 5, Ok("")), [r#"fs_list {path: ""}"#]);
+    done(&mut g, 6, Ok("docs/\nphoto.png"));
     let (_, txn) = call(&mut g, |g| {
         g.ui_events(w, &[UiEvent::Pressed(RESTORE)]).unwrap()
     });

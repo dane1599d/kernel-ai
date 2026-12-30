@@ -22,7 +22,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use appabi::{Ty, Val, wave};
-use kabi::live::NOTICE_FILES;
+use kabi::live::{NOTICE_FILES, SHELL_EDIT};
 use llmproto::act::Call;
 use llmproto::script::Answer;
 use serde_json::{Map, Value};
@@ -241,6 +241,9 @@ impl Shell {
                         true => self.run_shell_line(app, &args),
                         false => Err(String::from(crate::appline::NOT_BY_A_PERSON)),
                     }
+                }
+                (true, Ok(Effect::Call { name, args })) if name == SHELL_EDIT => {
+                    self.open_for_files(app, &args, user)
                 }
                 (true, Ok(Effect::Call { name, args })) if name == crate::deskcard::SHELL_CARD => {
                     match self.shell_card(app, ticket, &args) {

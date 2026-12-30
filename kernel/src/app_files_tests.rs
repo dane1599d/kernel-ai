@@ -27,6 +27,8 @@
 //!    again, on its own. The OS tells an app that lists files when they change (a
 //!    notice, `kabi::live::NOTICE_FILES`), whoever changed them: the AI, the
 //!    Terminal or an undo all go through the shell.
+//! 8. a click on Open with `notes.txt` selected: the Editor, not running before, shows
+//!    the file and takes the focus (`desktop`'s line, in the case's table).
 //!
 //! Each change is undone right after it: a plain `undo` reverts the newest live
 //! entry and is an entry of its own, so `undo` again would redo it (ADR 0002 D7).
@@ -34,24 +36,29 @@
 //! the entry undone), asked right after each: it keeps its last 64 entries, and the
 //! polling adds some.
 
-use crate::agent_desk_tests::{printed, window_up};
+use crate::agent_desk_tests::{START, click, printed, window_up};
+use crate::app_editor_files_tests::showing_file;
 use crate::files_tests::ask;
-use crate::{ipc, log, threads};
+use crate::ui_tests::DESK as POINTS;
+use crate::{app_editor_tests as editor, ipc, log, process, threads};
 use alloc::format;
 use alloc::string::String;
 use fsproto::{How, Reply, Request};
 use kabi::handle::Rights;
 
 const NAME: &str = "files-window";
+/// The Files window's Open button (`apps/files-ui`), the first in its row.
+const OPEN: (i32, i32) = POINTS.content(0, 260, 398);
 
 /// The plan lines this case adds, after the shell's `cc` and before the shell,
 /// whose route to `desktop` (`SHELL_DESK_FILES`) the app's effects take: `desktop`
-/// as the other agent cases run it, and the Files app's own line.
+/// as the other agent cases run it, the Files app's own line, and the Editor's.
 pub fn plan() -> String {
     format!(
-        "{}\n{}",
+        "{}\n{}\n{}",
         crate::agent_desk_tests::DESK,
-        kabi::plan::FILES_WINDOW
+        kabi::plan::FILES_WINDOW,
+        kabi::plan::system::EDITOR_APP
     )
 }
 
@@ -247,6 +254,20 @@ fn shows_without_being_asked() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// A person's click on Open has the Editor, started for it, show the file.
+fn opens_in_the_editor() -> Result<(), &'static str> {
+    if !lists(PICK_NOTES)? || !process::named(editor::NAME).is_empty() {
+        return Err("app-files: no notes.txt to open, or the Editor ran already");
+    }
+    click(&mut { START }, OPEN);
+    window_up("app-files", editor::NAME)?;
+    editor::until("the Editor to show notes.txt", SHOW_MS, |said| {
+        showing_file(said, "notes.txt")
+    })?;
+    log!("app-files: a click on Open showed notes.txt in the Editor");
+    Ok(())
+}
+
 pub fn check() -> Result<(), &'static str> {
     window_up("app-files", NAME)?;
     // Its first list of the home folder.
@@ -315,6 +336,7 @@ pub fn check() -> Result<(), &'static str> {
     }
     log!("app-files: the window went to a second folder and came back to the home folder");
     shows_without_being_asked()?;
+    opens_in_the_editor()?;
     log!(
         "app-files: the agent made, moved and trashed a file at once, the Files window showed each state and a second folder, and undo put each back; the log showed each change and each undo"
     );
