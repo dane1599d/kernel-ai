@@ -179,7 +179,7 @@ jobs:
       - if: steps.scope.outputs.code == 'true'
         run: cargo clippy --all-targets --features linetable/alloc,kaibundle/alloc -- -D warnings
       - if: steps.scope.outputs.code == 'true'
-        run: cargo clippy -p kernel --target x86_64-unknown-none --features spikes -- -D warnings
+        run: cargo clippy -p kernel --target x86_64-unknown-none -- -D warnings
       - name: Clippy for the engine crates on the soft-float kernel target
         if: steps.scope.outputs.code == 'true'
         run: cargo clippy -p gguf -p cpufeat -p quant -p bpe -p infer -p installer --target x86_64-unknown-none -- -D warnings
@@ -340,7 +340,7 @@ jobs:
       - id: build
         name: Build the kernel, user programs and component versions (as test does)
         run: |
-          cargo xtask build --spikes --out "$RUNNER_TEMP/prebuilt"
+          cargo xtask build --out "$RUNNER_TEMP/prebuilt"
           echo "sha=$(sha256sum "$RUNNER_TEMP/prebuilt/manifest.txt" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -411,7 +411,7 @@ jobs:
         with:
           name: prebuilt
           path: ${{ runner.temp }}/prebuilt
-      - name: Boot kernel with spikes and check pass/fail
+      - name: Boot the kernel and check pass/fail
         env:
           PREBUILT_SHA: ${{ needs.prebuild.outputs.sha }}
         run: |

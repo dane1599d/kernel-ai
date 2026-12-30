@@ -10,10 +10,6 @@ name = "kernel"
 test = false
 bench = false
 
-[features]
-# Links the Rhai and wasmi spikes into the kernel and runs them at boot (M0 spike).
-spikes = ["dep:spike-rhai", "dep:spike-wasmi"]
-
 [dependencies]
 acpitables = { path = "../acpitables" }
 amdvi = { path = "../amdvi" }
@@ -62,5 +58,3 @@ x86_64 = "0.15.5"
 # Already in the tree through virtio-drivers; named for the Transport trait's bounds.
 zerocopy = { version = "0.8.40", default-features = false }
 bitflags = { version = "2.13.2", default-features = false }
-spike-rhai = { path = "../spikes/rhai", optional = true }
-spike-wasmi = { path = "../spikes/wasmi", optional = true }
