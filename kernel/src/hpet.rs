@@ -15,8 +15,8 @@
 //! - `clock=hpet`: the HPET always;
 //! - neither: the TSC under KVM, whether or not it is invariant or the
 //!   hypervisor reports its rate (P6 G67), and under VirtualBox (its ACPI
-//!   tables say VBOX) when it reports the rate; the HPET everywhere else, TCG
-//!   included.
+//!   tables or its CPUID signature say so) when it reports the rate; the HPET
+//!   everywhere else, TCG included.
 //!
 //! The TSC is kept only if it calibrates, and then agrees with the HPET within
 //! [`DRIFT_PPM`] between two windows of [`DRIFT_WINDOW_NS`], in one of
@@ -268,7 +268,7 @@ fn recheck() -> bool {
         if !WARNED.swap(true, Ordering::Relaxed) {
             let r = reference();
             log!(
-                "ci-warning: clock: the TSC clock moved over {RECHECK_PPM} ppm from the {r} in two re-checks; kept, since the {r} would be far slower"
+                "ci-warning: clock: the TSC clock moved over {RECHECK_PPM} ppm from the {r} in two re-checks; kept, as it is under VirtualBox or with clock=tsc"
             );
         }
         return confirming;
@@ -421,8 +421,8 @@ fn pair_after(from: (u64, u64), window_ns: u64) -> (u64, u64) {
 
 /// Picks the clock (see the module's docs) and logs which, and why. Runs on the
 /// boot CPU before the others start.
-pub fn select_clock(cmdline: &str, virtualbox: bool) {
-    match clock::choose(cmdline, clock::Machine::detect(virtualbox)) {
+pub fn select_clock(cmdline: &str, on: clock::Machine) {
+    match clock::choose(cmdline, on) {
         Clock::Icount => {
             set_zero(0);
             TSC_MULT.store(1 << 32, Ordering::Release);

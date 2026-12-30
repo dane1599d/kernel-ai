@@ -51,8 +51,8 @@ pub fn init_ap() {
 /// Calibrates the local APIC timer against the HPET (or the PM timer standing
 /// in for it) and starts ticking.
 /// Interrupts must still be disabled.
-pub fn init(virtualbox: bool) -> Result<(), &'static str> {
-    let hz = cpufeat::clock::tick_hz(crate::cmdline(), virtualbox);
+pub fn init(on: cpufeat::clock::Machine) -> Result<(), &'static str> {
+    let hz = cpufeat::clock::tick_hz(crate::cmdline(), on);
     RATE_HZ.store(hz, Ordering::Relaxed);
     apic::timer_configure();
     apic::timer_start(u32::MAX);

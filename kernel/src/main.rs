@@ -460,12 +460,13 @@ fn init_devices() -> &'static acpitables::Platform {
         let apic_id = apic::init_local(platform)?;
         smp::set_boot_lapic(apic_id);
         hpet::init(platform)?;
-        hpet::select_clock(cmdline(), platform.virtualbox());
+        let machine = cpufeat::clock::Machine::detect(platform.virtualbox());
+        hpet::select_clock(cmdline(), machine);
         if cmdline().split_whitespace().any(|word| word == "stamp=ms") {
             serial::stamp_lines(true);
             log!("serial: each line starts with [the kernel clock h the HPET], in seconds");
         }
-        timer::init(platform.virtualbox())?;
+        timer::init(machine)?;
         entropy::init();
         cmos::init(platform);
         // ADR 0007 section 8: no 8042 when the FADT says the machine has none.

@@ -10,18 +10,24 @@ pub struct Machine {
     pub invariant: bool,
     /// The TSC's rate as the hypervisor reports it ([`crate::hypervisor_tsc_khz`]).
     pub reported_khz: Option<u32>,
-    /// VirtualBox wrote the ACPI tables, whatever signature it shows.
-    pub virtualbox: bool,
+    /// The ACPI tables say VirtualBox wrote them.
+    pub vbox_tables: bool,
 }
 
 impl Machine {
-    pub fn detect(virtualbox: bool) -> Self {
+    pub fn detect(vbox_tables: bool) -> Self {
         Self {
             signature: crate::hypervisor_signature(),
             invariant: crate::invariant_tsc(),
             reported_khz: crate::hypervisor_tsc_khz(),
-            virtualbox,
+            vbox_tables,
         }
+    }
+
+    /// Either sign is enough: VirtualBox can show KVM's signature or none, and
+    /// its firmware could name another maker in the tables.
+    fn virtualbox(&self) -> bool {
+        self.vbox_tables || self.signature == Some(*b"VBoxVBoxVBox")
     }
 }
 
@@ -54,15 +60,17 @@ pub fn choose(cmdline: &str, on: Machine) -> Clock {
     if said("clock=tsc") {
         return kept("clock=tsc");
     }
-    if on.virtualbox {
+    if on.virtualbox() {
         // Its TSC runs slow, and steadily so, for a while after power-on. Only
         // the rate its Minimal paravirtualization interface reports tells that
-        // from the real one. Kept, because the model runs at about a third of
-        // the speed on the HPET.
+        // from the real one. Kept, as with `clock=tsc`, the setting the owner's
+        // VirtualBox machine has run on since October 2026. An HPET read costs
+        // about 10 us there, and at 1 kHz they livelocked 8 vCPUs; the HPET at
+        // 250 Hz was never tried.
         return match on.reported_khz {
             Some(_) => kept("VirtualBox, which reports the TSC's rate"),
             None => Clock::Reference(
-                "VirtualBox reports no TSC rate, so this will be slow: set its paravirtualization interface to Minimal",
+                "VirtualBox reports no TSC rate: set its paravirtualization interface to Minimal",
             ),
         };
     }
@@ -88,17 +96,17 @@ pub fn choose(cmdline: &str, on: Machine) -> Clock {
 pub const HZ: u64 = 1000;
 const MIN_HZ: u64 = 100;
 /// Under VirtualBox on Hyper-V each tick costs two exits, and 8 vCPUs ticking at
-/// 1 kHz leave the guest a few percent of its CPU time.
+/// 1 kHz leave the guest a few percent of its CPU time, on the TSC too.
 const VIRTUALBOX_HZ: u64 = 250;
 
 /// The timer's ticks per second: `hz=` in `cmdline`, or the machine's default.
-pub fn tick_hz(cmdline: &str, virtualbox: bool) -> u64 {
+pub fn tick_hz(cmdline: &str, on: Machine) -> u64 {
     let asked = cmdline
         .split_whitespace()
         .find_map(|word| word.strip_prefix("hz=")?.parse::<u64>().ok());
     match asked {
         Some(hz) => hz.clamp(MIN_HZ, HZ),
-        None if virtualbox => VIRTUALBOX_HZ,
+        None if on.virtualbox() => VIRTUALBOX_HZ,
         None => HZ,
     }
 }
@@ -112,7 +120,7 @@ mod tests {
         signature: Some(*b"VBoxVBoxVBox"),
         invariant: true,
         reported_khz: Some(4_500_000),
-        virtualbox: true,
+        vbox_tables: true,
     };
 
     fn machine(signature: Option<[u8; 12]>, invariant: bool, khz: Option<u32>) -> Machine {
@@ -120,18 +128,25 @@ mod tests {
             signature,
             invariant,
             reported_khz: khz,
-            virtualbox: false,
+            vbox_tables: false,
         }
     }
 
     /// The release image has no command line.
     #[test]
     fn a_plain_boot_in_virtualbox_takes_the_tsc_and_250_hz() {
-        for signature in [VBOX.signature, KVM] {
-            let on = Machine { signature, ..VBOX };
+        let tables_alone = Machine {
+            signature: KVM,
+            ..VBOX
+        };
+        let signature_alone = Machine {
+            vbox_tables: false,
+            ..VBOX
+        };
+        for on in [VBOX, tables_alone, signature_alone] {
             assert!(matches!(choose("", on), Clock::Tsc { kept: true, .. }));
+            assert_eq!(tick_hz("", on), 250);
         }
-        assert_eq!(tick_hz("", true), 250);
     }
 
     /// With no reported rate a slow start looks settled, so the HPET stays,
@@ -154,7 +169,7 @@ mod tests {
             let clock = choose("quiet", machine(KVM, invariant, khz));
             assert!(matches!(clock, Clock::Tsc { kept: false, .. }), "{clock:?}");
         }
-        assert_eq!(tick_hz("", false), 1000);
+        assert_eq!(tick_hz("", machine(KVM, true, None)), 1000);
     }
 
     #[test]
@@ -177,12 +192,10 @@ mod tests {
             assert_eq!(choose("clock=icount", on), Clock::Icount);
             let asked = choose("clock=tsc hz=250", on);
             assert!(matches!(asked, Clock::Tsc { kept: true, .. }));
+            assert_eq!(tick_hz("hz=500", on), 500);
+            assert_eq!(tick_hz("hz=5", on), 100);
+            assert_eq!(tick_hz("x hz=9999", on), 1000);
         }
-        for virtualbox in [true, false] {
-            assert_eq!(tick_hz("hz=500", virtualbox), 500);
-            assert_eq!(tick_hz("hz=5", virtualbox), 100);
-            assert_eq!(tick_hz("x hz=9999", virtualbox), 1000);
-        }
-        assert_eq!(tick_hz("hz=fast", true), 250);
+        assert_eq!(tick_hz("hz=fast", VBOX), 250);
     }
 }
