@@ -123,7 +123,7 @@ cargo xtask run --accel kvm --local qwen3-4b-2507   # QEMU on Linux; --accel wsl
 cargo xtask test --accel kvm                        # every boot test (Linux or WSL2)
 ```
 
-Without `--local`, `cargo xtask run` starts with no model, and everything except the AI works. `cargo xtask vbox --start` starts that machine; power it off before you build again. It lives in `D:\kai-vbox`, or in the folder `KAI_VBOX_DIR` names, on the same drive as the model. `cargo test -p shellcore` runs one crate's tests on the host. Start with `kernel/`, `shellcore/` (the shell and Kai's actions), `infer/` (the model engine), `deskcore/` (the desktop) and `apps/`. The [roadmap](docs/roadmap.md) says what state each part is in, and [docs/adr](docs/adr/README.md) why it is built so.
+Without `--local`, `cargo xtask run` starts with no model, and everything except the AI works. `cargo xtask vbox --start` starts the VirtualBox machine; power it off before you build again. It lives in `D:\kai-vbox`, or in the folder `KAI_VBOX_DIR` names, on the same drive as the model. `cargo test -p shellcore` runs one crate's tests on the host. Start with `kernel/`, `shellcore/` (the shell and Kai's actions), `infer/` (the model engine), `deskcore/` (the desktop) and `apps/`. The [roadmap](docs/roadmap.md) says what state each part is in, and [docs/adr](docs/adr/README.md) why it is built so.
 
 ## Status
 
