@@ -2,9 +2,10 @@
 //! command line's address settings (`config`) and putting one on the interface
 //! (`address`), what a DHCP lease is to the one held (`lease`), DNS queries
 //! and replies (`dns`), the resolver's TTL cache (`cache`), ping statistics
-//! (`ping`), the test DNS zone (`fixture`), and when a virtio driver notifies
-//! its device (`kick`). The
-//! kernel owns the card, the smoltcp interface and the clock, and drives these.
+//! (`ping`), the stream table's limits and close deadline (`streams`), the test
+//! DNS zone (`fixture`), and when a virtio driver notifies its device (`kick`).
+//! The kernel owns the card, the smoltcp interface and the clock, and drives
+//! these.
 
 #![no_std]
 
@@ -21,6 +22,7 @@ pub mod fixture;
 pub mod kick;
 pub mod lease;
 pub mod ping;
+pub mod streams;
 
 use alloc::format;
 use alloc::string::String;

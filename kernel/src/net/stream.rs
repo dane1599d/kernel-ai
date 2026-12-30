@@ -10,8 +10,12 @@
 //! - **Closing the handle** (HANDLE_CLOSE) closes the stream, as NET_CLOSE does.
 //! - **Buffers** (spike P5-S2): a stream receives into [`RX_BUFFER`], a bulk one
 //!   into [`BULK_RX_BUFFER`]; smoltcp offers the peer a window scaled to fit.
-//! - **A process that ends** has every stream it held aborted ([`on_exit`]). A
-//!   closed stream lingers only until its close is done ([`reap`]).
+//! - **A process that ends** has every stream it held open aborted
+//!   ([`on_exit`]).
+//! - **A closed stream** keeps its socket, and its buffers, until its close is
+//!   done ([`reap`]), so it counts against every limit until then, and a connect
+//!   waits for it. A peer that never sends its FIN cannot keep it: it is aborted
+//!   [`CLOSE_DEADLINE_MS`] after the close.
 //! - **A revoked grant** (bug hunt 2's H2-18): a stream connected on a
 //!   `NetDest` given under a grant node is under that node too. Revoking it
 //!   aborts the stream at once ([`on_revoke`]): the peer gets a reset, the
@@ -28,14 +32,15 @@ use alloc::vec::Vec;
 use captable::grant::{GrantRef, Live};
 use core::net::Ipv4Addr;
 use kabi::Error;
+use netcore::streams::{Held, Limits, Linger};
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
 use smoltcp::wire::IpAddress;
 use spin::Mutex;
 
-/// Streams one process may hold open.
+/// Streams one process may hold, open or closing.
 pub const MAX_PER_PROCESS: usize = kabi::net::STREAMS_PER_PROCESS;
-/// Streams open at once, in all.
+/// Streams at once, open or closing, in all.
 pub const MAX_STREAMS: usize = kabi::net::STREAMS_MAX;
 /// The most bytes one NET_SEND takes or one NET_RECV gives.
 pub const MAX_CALL: usize = kabi::net::STREAM_MAX_CALL;
@@ -49,8 +54,24 @@ pub const BULK_RX_BUFFER: usize = 1024 * 1024;
 pub const MAX_BULK: usize = 4;
 pub const MAX_BULK_PER_PROCESS: usize = 2;
 const TX_BUFFER: usize = 64 * 1024;
-/// Closed streams whose close is still going out; the oldest is aborted past it.
-const MAX_CLOSING: usize = 32;
+const LIMITS: Limits = Limits {
+    per_process: MAX_PER_PROCESS,
+    total: MAX_STREAMS,
+    bulk: MAX_BULK,
+    bulk_per_process: MAX_BULK_PER_PROCESS,
+};
+/// Every slot full, open or closing, leaves the rest of the kernel half its heap.
+const _: () = assert!(
+    LIMITS.worst_case(RX_BUFFER, BULK_RX_BUFFER, TX_BUFFER)
+        <= crate::memory::heap::HEAP_SIZE as usize / 2
+);
+/// How long a closed stream may take to close before it is aborted. smoltcp's
+/// own timeout cannot be the bound: it counts from the peer's last segment, so
+/// a peer that keeps answering is never timed out.
+pub const CLOSE_DEADLINE_MS: u64 = kabi::net::STREAM_CLOSE_MS;
+/// The longest a connect waits for closes: their deadline, and a second for the
+/// resets to go out.
+const CONNECT_WAIT_MS: u64 = CLOSE_DEADLINE_MS + 1_000;
 /// The longest NET_POLL wait, and the gap between its polls.
 pub const MAX_WAIT_MS: u64 = 60_000;
 const POLL_GAP_MS: u64 = 1;
@@ -91,9 +112,35 @@ impl Stream {
     }
 }
 
+/// A closed stream whose close is not done yet.
+struct Closing {
+    owner: u64,
+    socket: SocketHandle,
+    bulk: bool,
+    /// When it is aborted if its close is not done by then (`hpet` ns).
+    deadline: u64,
+}
+
 struct Streams {
     open: Vec<Option<Stream>>,
-    closing: Vec<SocketHandle>,
+    closing: Vec<Closing>,
+}
+
+impl Streams {
+    fn open(&self) -> impl Iterator<Item = Held> + '_ {
+        let open = self.open.iter().flatten().filter(|s| s.open());
+        open.map(|s| Held {
+            owner: s.owner,
+            bulk: s.bulk,
+        })
+    }
+
+    fn closing(&self) -> impl Iterator<Item = Held> + '_ {
+        self.closing.iter().map(|c| Held {
+            owner: c.owner,
+            bulk: c.bulk,
+        })
+    }
 }
 
 static STREAMS: Mutex<Streams> = Mutex::new(Streams {
@@ -123,7 +170,9 @@ fn index(id: u64) -> Option<usize> {
 /// Opens a stream for `owner` to `addr`:`port`, which the caller checked
 /// against its `NetDest`; `bulk` gives it the larger buffer, and `meter` is
 /// that `NetDest`'s day's bytes, if it is an agent's. `grant` is the node
-/// that `NetDest` was given under: Revoked if it is gone. Its id.
+/// that `NetDest` was given under: Revoked if it is gone. Its id. Busy at once
+/// when the open streams are at a limit; when only closing ones are in the way,
+/// it waits for them, so a process that closes a stream can open the next.
 pub fn connect(
     owner: u64,
     addr: Ipv4Addr,
@@ -131,32 +180,58 @@ pub fn connect(
     bulk: bool,
     meter: Option<super::dest::Meter>,
     grant: Option<GrantRef>,
+    cancel: impl Fn() -> bool,
 ) -> Result<u64, Error> {
+    let until = netcore::streams::deadline(hpet::nanos(), CONNECT_WAIT_MS);
+    loop {
+        let ticket = super::frames_ticket();
+        if let Some(id) = try_connect(owner, addr, port, bulk, &meter, grant)? {
+            return Ok(id);
+        }
+        if hpet::nanos() >= until {
+            return Err(Error::Busy);
+        }
+        if cancel() {
+            return Err(Error::Interrupted);
+        }
+        super::wait_for_frames(ticket, POLL_GAP_MS);
+    }
+}
+
+/// [`connect`] without the wait: None while closing streams are in the way.
+fn try_connect(
+    owner: u64,
+    addr: Ipv4Addr,
+    port: u16,
+    bulk: bool,
+    meter: &Option<super::dest::Meter>,
+    grant: Option<GrantRef>,
+) -> Result<Option<u64>, Error> {
     let mut guard = NET.lock();
     let net = guard.as_mut().ok_or(Error::Unavailable)?;
     if net.setup.status().address.is_none() {
         return Err(Error::Unavailable);
     }
+    // Takes in the closes that are done, and frees their slots.
+    net.poll();
     let mut streams = STREAMS.lock();
     // Under this lock, which [`on_revoke`] takes only after the generations
     // moved on: a revoke is either seen here or finds the stream there.
     if grant.is_some_and(|grant| !Kernel.alive(grant)) {
         return Err(Error::Revoked);
     }
-    let live = streams.open.iter().flatten().filter(|s| s.open());
-    let (mine, bulks, my_bulks) = live.clone().fold((0, 0, 0), |(m, b, mb), s| {
-        let own = s.owner == owner;
-        (
-            m + usize::from(own),
-            b + usize::from(s.bulk),
-            mb + usize::from(own && s.bulk),
-        )
-    });
-    let total = live.count();
-    let bulk_full = bulks >= MAX_BULK || my_bulks >= MAX_BULK_PER_PROCESS;
-    if mine >= MAX_PER_PROCESS || total >= MAX_STREAMS || (bulk && bulk_full) {
+    if !LIMITS.allow(streams.open(), owner, bulk) {
         return Err(Error::Busy);
     }
+    if !LIMITS.allow(streams.open().chain(streams.closing()), owner, bulk) {
+        return Ok(None);
+    }
+    // Room for every stream to be closing, so a close never allocates.
+    let room = MAX_STREAMS.saturating_sub(streams.closing.len());
+    streams
+        .closing
+        .try_reserve_exact(room)
+        .map_err(|_| Error::NoMemory)?;
     let rx_len = if bulk { BULK_RX_BUFFER } else { RX_BUFFER };
     let socket = tcp::Socket::new(
         tcp::SocketBuffer::new(buffer(rx_len)?),
@@ -167,7 +242,7 @@ pub fn connect(
         owner,
         socket: Some(socket),
         bulk,
-        meter,
+        meter: meter.clone(),
         connected: false,
         grant,
     };
@@ -181,7 +256,7 @@ pub fn connect(
     streams.open[at] = Some(stream);
     drop(streams);
     net.poll();
-    Ok(at as u64 + 1)
+    Ok(Some(at as u64 + 1))
 }
 
 fn buffer(len: usize) -> Result<Vec<u8>, Error> {
@@ -362,7 +437,8 @@ pub fn poll(
 }
 
 /// NET_CLOSE: closes `owner`'s stream `id`. What it sent still goes out; the
-/// socket stays until its close is done. A revoked stream's place is freed.
+/// socket stays, and counts against the limits, until its close is done or
+/// [`CLOSE_DEADLINE_MS`] has passed. A revoked stream's place is freed.
 pub fn close(owner: u64, id: u64) -> Result<(), Error> {
     let mut guard = NET.lock();
     let net = guard.as_mut().ok_or(Error::Unavailable)?;
@@ -383,26 +459,22 @@ pub fn close(owner: u64, id: u64) -> Result<(), Error> {
         return Ok(());
     };
     net.sockets.get_mut::<tcp::Socket>(socket).close();
-    linger(net, &mut streams.closing, socket);
+    // Within the room connect reserved: the limits keep open and closing
+    // streams together to MAX_STREAMS.
+    streams.closing.push(Closing {
+        owner: stream.owner,
+        socket,
+        bulk: stream.bulk,
+        deadline: netcore::streams::deadline(hpet::nanos(), CLOSE_DEADLINE_MS),
+    });
     drop(streams);
     net.poll();
     Ok(())
 }
 
-/// Keeps closed `socket` until [`reap`] finds its close done (its FIN goes
-/// out at the next poll); past [`MAX_CLOSING`] the oldest is aborted and
-/// dropped.
-fn linger(net: &mut Net, closing: &mut Vec<SocketHandle>, socket: SocketHandle) {
-    if closing.len() == MAX_CLOSING {
-        let oldest = closing.remove(0);
-        net.sockets.get_mut::<tcp::Socket>(oldest).abort();
-        net.sockets.remove(oldest);
-    }
-    closing.push(socket);
-}
-
-/// Every stream `pid` held is aborted and gone: a process that ends keeps
-/// nothing open.
+/// Every stream `pid` held open is aborted and gone: a process that ends
+/// keeps nothing open. The ones it closed still finish closing, within their
+/// deadline.
 pub fn on_exit(pid: u64) {
     let mut guard = NET.lock();
     let Some(net) = guard.as_mut() else {
@@ -436,10 +508,8 @@ pub fn on_revoke() {
     let Some(net) = guard.as_mut() else {
         return;
     };
-    // Not through `linger`: past its 32 a revoke reaching more streams would
-    // drop some before their reset went, and cut others' closes short. Only
-    // streams with a socket are aborted, and those are never more than the
-    // limit.
+    // Only streams with a socket are aborted, and those are never more than
+    // the limit.
     let mut aborted = [None; MAX_STREAMS];
     let mut streams = STREAMS.lock();
     let revoked = streams
@@ -461,18 +531,28 @@ pub fn on_revoke() {
     }
 }
 
-/// Removes the closed streams whose close is done; called after each poll.
+/// Removes the closed streams whose close is done, and aborts the ones past
+/// their deadline; called after each poll. An aborted socket stays for one more
+/// poll, which sends the peer its reset; it is CLOSED then, and removed.
 pub(super) fn reap(net: &mut Net) {
     let Some(mut streams) = STREAMS.try_lock() else {
         return;
     };
-    streams.closing.retain(|&handle| {
-        let socket = net.sockets.get::<tcp::Socket>(handle);
+    let now = hpet::nanos();
+    streams.closing.retain(|closing| {
+        let socket = net.sockets.get_mut::<tcp::Socket>(closing.socket);
         let done = matches!(socket.state(), tcp::State::Closed | tcp::State::TimeWait);
-        if done {
-            net.sockets.remove(handle);
+        match netcore::streams::linger(done, closing.deadline, now) {
+            Linger::Wait => true,
+            Linger::Abort => {
+                socket.abort();
+                true
+            }
+            Linger::Done => {
+                net.sockets.remove(closing.socket);
+                false
+            }
         }
-        !done
     });
 }
 

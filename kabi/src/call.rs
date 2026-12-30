@@ -737,17 +737,17 @@ pub const PART_PEER_NAME: u64 = 191;
 /// `addr`:`port` (the IPv4 address as a big-endian `u32`), on the `NetDest`
 /// handle `dest`, which needs CONNECT and must allow it: in its literal
 /// ranges, or an address it resolved within the answer's TTL, on its ports
-/// (never a loopback, link-local or broadcast answer). Returns at once with a
-/// `Stream` handle; [`NET_POLL`] says when it is connected or failed.
-/// `flags`: [`super::net::STREAM_BULK`]. Permission where the destination
-/// does not allow it, or while the day's bytes are spent (which can be brief:
-/// a receive in flight holds its `cap` of them until it reads, so ask again
-/// before treating the day as done); Busy past [`super::net::STREAMS_PER_PROCESS`],
+/// (never a loopback, link-local or broadcast answer). Returns a `Stream`
+/// handle at once, or once closed streams holding the last slots are done
+/// (at most 6 s, then Busy; Interrupted on Ctrl-C or a kill).
+/// [`NET_POLL`] says when it is connected or failed. `flags`:
+/// [`super::net::STREAM_BULK`]. Permission where the destination does not
+/// allow it, or while the day's bytes are spent (which can be brief: a receive
+/// in flight holds its `cap` of them until it reads, so ask again before
+/// treating the day as done); Busy past [`super::net::STREAMS_PER_PROCESS`],
 /// [`super::net::STREAMS_MAX`], or 4 bulk streams in all or 2 of one
 /// process's; Unavailable with no address yet. Closing the handle closes the
-/// stream. The stream is under the grant node `dest` was given under, if any:
-/// a [`GRANT_REVOKE`] of it aborts the stream at once, and its handle answers
-/// Revoked from then on, as `dest` does. Numbered at merge (P5 task 2).
+/// stream. A [`GRANT_REVOKE`] of `dest`'s grant node aborts it: then Revoked.
 pub const NET_CONNECT: u64 = 192;
 /// `net_send(stream, ptr, len) -> sent`: queues up to `len` bytes, at most
 /// [`super::net::STREAM_MAX_CALL`] (TooBig over it); 0 while the send buffer
@@ -768,8 +768,8 @@ pub const NET_RECV: u64 = 194;
 /// kill; Revoked once its grant was, a wait under way included.
 pub const NET_POLL: u64 = 195;
 /// `net_close(stream) -> 0`: closes the stream and its handle; what was sent
-/// still goes out. A revoked stream's handle closes too. A process that ends
-/// has its streams aborted.
+/// has [`super::net::STREAM_CLOSE_MS`] to go out. A revoked stream's handle
+/// closes too. A process that ends has its open streams aborted.
 pub const NET_CLOSE: u64 = 196;
 /// `net_time() -> seconds since 1970 UTC`: the date a TLS client checks
 /// certificates against, Limine's date at boot plus the time since, as

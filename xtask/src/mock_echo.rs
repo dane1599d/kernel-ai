@@ -2,14 +2,20 @@
 //! connection sends, until it closes, on a free local port, which the guest
 //! reaches at 10.0.2.2 through QEMU's user networking and is told about with
 //! `echo=`. A read of exactly [`BYE`] is sent back and then the server closes,
-//! for the stream case's end-of-stream check.
+//! for the stream case's end-of-stream check. After a read of exactly [`HOLD`]
+//! it keeps its end open whatever the guest does, for its check of closes.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
+use std::time::Duration;
 
 /// The line after which the server closes its end.
 pub const BYE: &[u8] = b"bye\n";
+/// The line after which the server neither reads nor closes for [`HOLD_FOR`],
+/// far past the guest's deadline for a close.
+const HOLD: &[u8] = b"hold\n";
+const HOLD_FOR: Duration = Duration::from_secs(60);
 
 pub struct MockEcho {
     pub port: u16,
@@ -41,6 +47,10 @@ pub fn start() -> Result<MockEcho, String> {
 fn echo(mut stream: TcpStream) {
     let mut buf = [0u8; 16 * 1024];
     while let Ok(n) = stream.read(&mut buf) {
+        if &buf[..n] == HOLD {
+            thread::sleep(HOLD_FOR);
+            break;
+        }
         if n == 0 || stream.write_all(&buf[..n]).is_err() || &buf[..n] == BYE {
             break;
         }

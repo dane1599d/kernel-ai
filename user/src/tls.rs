@@ -7,9 +7,9 @@
 //!   with RESOLVE_ON, which the kernel answers only for names under the
 //!   handle's suffixes, and connected with NET_CONNECT, which reaches only an
 //!   address the handle resolved. A name the handle does not cover is
-//!   `HttpError::Refused`. Each wait is at most [`IO_TIMEOUT_MS`], and never
-//!   past the dial's deadline (K's review of #755), so a stalled or trickling
-//!   peer ends the fetch rather than hold it.
+//!   `HttpError::Refused`. Each wait on the peer is at most [`IO_TIMEOUT_MS`],
+//!   and never past the dial's deadline ([`NetDial::deadline_ns`]), so a
+//!   stalled or trickling peer ends the fetch rather than hold it.
 //! - **Roots** ([`roots`]): Mozilla's, and the boot bundle's
 //!   `netroots/<n>.der`, which only a test bundle has (xtask's HTTPS mock's
 //!   CA).
@@ -199,8 +199,10 @@ pub struct NetDial {
     pub dest: Handle,
     /// Ask for a bulk stream's larger receive buffer (a download).
     pub bulk: bool,
-    /// When the call must end, on `sys::time_ns`: no connect, send or
-    /// receive waits past it. `u64::MAX` for none.
+    /// When the call must end, on `sys::time_ns`: no wait for the peer to
+    /// accept, send or receive goes past it. `u64::MAX` for none. The kernel's
+    /// own waits are outside it: up to 5 s for a name, and up to 6 s for
+    /// closing streams to free a slot before a connect.
     pub deadline_ns: u64,
 }
 

@@ -179,6 +179,7 @@ pub(super) const CASES: &[TestCase] = &[
             "net-stream: past its day's bytes, a receive on an ended stream gave 0, not Permission",
             // H5-19: a connect skips a port a live stream holds.
             "net-stream: with the port counter come round to a live stream's port ",
+            "net-stream: two closed streams whose peer never closed held their slots until their deadline",
         ],
         ..case("net-stream", "test=net-stream")
     },
@@ -200,6 +201,7 @@ pub(super) const CASES: &[TestCase] = &[
             "net-stream: an agent's NetDest past its day's bytes was refused a receive, a send and a connect, and counted nothing past its budget",
             "net-stream: past its day's bytes, a receive on an ended stream gave 0, not Permission",
             "net-stream: with the port counter come round to a live stream's port ",
+            "net-stream: two closed streams whose peer never closed held their slots until their deadline",
         ],
         ..case("net-stream-polled", "test=net-stream")
     },

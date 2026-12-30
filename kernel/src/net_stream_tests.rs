@@ -6,7 +6,7 @@ use crate::fpu_tests::wait_exit;
 use crate::net::dest::Meter;
 use crate::net_tests::{NETCHECK_LIMITS, SETUP_WAIT_MS, netcheck, netdest, wait_for};
 use crate::process::{self, SpawnRequest};
-use crate::{log, net, threads};
+use crate::{hpet, log, net, threads};
 use core::net::Ipv4Addr;
 use kabi::ExitReason;
 
@@ -25,6 +25,8 @@ use kabi::ExitReason;
 ///   ([`budget_end_check`]).
 /// - A connect never takes the local port of a stream still open, even once
 ///   the port counter has come round to it ([`port_check`]).
+/// - A closed stream keeps its slot while its peer keeps its end open, until its
+///   deadline ([`closing_check`]).
 pub fn stream_check(cmdline: &str) -> Result<(), &'static str> {
     let (server, port) = cmdline
         .split_whitespace()
@@ -74,7 +76,8 @@ pub fn stream_check(cmdline: &str) -> Result<(), &'static str> {
     replace_check(&spec, port)?;
     budget_check(&spec, port)?;
     budget_end_check(&spec, port)?;
-    port_check(server, port)
+    port_check(server, port)?;
+    closing_check(server, port)
 }
 
 /// The card is kicked for receive buffers only when it asked to hear of them
@@ -247,14 +250,14 @@ fn budget_end_check(spec: &str, port: u16) -> Result<(), &'static str> {
 /// still open, even once the port counter has come round to it, so no new
 /// stream to the same server takes a live one's four-tuple.
 fn port_check(server: Ipv4Addr, port: u16) -> Result<(), &'static str> {
-    let held = net::stream::connect(0, server, port, false, None, None)
+    let held = net::stream::connect(0, server, port, false, None, None, || false)
         .map_err(|_| "net-stream: cannot open a stream to hold a port")?;
     let result = match net::stream::local_port(0, held) {
         None => Err("net-stream: a new stream has no local port"),
         Some(taken) => {
             // Where 16383 more connects would leave the counter.
             net::draw_next(taken);
-            match net::stream::connect(0, server, port, false, None, None) {
+            match net::stream::connect(0, server, port, false, None, None, || false) {
                 Err(_) => Err("net-stream: cannot open a second stream"),
                 Ok(next) => {
                     let got = net::stream::local_port(0, next);
@@ -271,6 +274,42 @@ fn port_check(server: Ipv4Addr, port: u16) -> Result<(), &'static str> {
     let (taken, got) = result?;
     log!(
         "net-stream: with the port counter come round to a live stream's port {taken}, the next connect took {got}"
+    );
+    Ok(())
+}
+
+/// Closed streams keep their buffers while a peer keeps its end open, so they
+/// count against the limits, and are reset at their deadline: with a process's
+/// two bulk streams closed on a server that never closes its own end, the next
+/// bulk one opens only once the deadline has passed. A connect cancelled while
+/// it waits for them answers Interrupted.
+fn closing_check(server: Ipv4Addr, port: u16) -> Result<(), &'static str> {
+    use kabi::net::STREAM_WRITABLE;
+    use net::stream;
+    let connect = || stream::connect(0, server, port, true, None, None, || false);
+    let mut held = [0; stream::MAX_BULK_PER_PROCESS];
+    for id in &mut held {
+        *id = connect().map_err(|_| "net-stream: cannot open a bulk stream")?;
+        let sent = stream::poll(0, *id, STREAM_WRITABLE, SETUP_WAIT_MS, || false)
+            .and_then(|_| stream::send(0, *id, b"hold\n"));
+        sent.map_err(|_| "net-stream: cannot ask the server to hold a stream")?;
+    }
+    let started = hpet::nanos();
+    for id in held {
+        stream::close(0, id).map_err(|_| "net-stream: cannot close a held stream")?;
+    }
+    let cancelled = stream::connect(0, server, port, true, None, None, || true);
+    if cancelled != Err(kabi::Error::Interrupted) {
+        return Err("net-stream: a cancelled connect did not answer Interrupted");
+    }
+    let next = connect().map_err(|_| "net-stream: a closed stream outlasted its deadline")?;
+    let waited_ms = hpet::nanos().saturating_sub(started) / 1_000_000;
+    let _ = stream::close(0, next);
+    if waited_ms < stream::CLOSE_DEADLINE_MS {
+        return Err("net-stream: a stream still closing did not count against the limits");
+    }
+    log!(
+        "net-stream: two closed streams whose peer never closed held their slots until their deadline: the next opened after {waited_ms} ms"
     );
     Ok(())
 }
