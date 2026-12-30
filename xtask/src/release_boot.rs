@@ -1,4 +1,4 @@
-//! `cargo xtask release-boot --image PATH --model PATH|download [--accel kvm]
+//! `cargo xtask release-boot --image PATH --model PATH|download:ID [--accel kvm]
 //! [--timeout SECS]`: boots a release image as it is (the release itself
 //! once `release/pkgrepo` is committed, else a `release-image --test-root`
 //! one), its one disk on virtio-blk, with the model file attached read-only as the
@@ -15,21 +15,22 @@
 //! VM does, and the desk and the keys come on that boot. The keys wait for
 //! `slots: up in kai-a`, which R's boot never prints.
 
-use crate::cases::release::{RELEASE_BOOT, RELEASE_DOWNLOAD};
+use crate::cases::release::{MODEL_BYTES, RELEASE_BOOT, download};
 use crate::options::{Accel, Sizing};
 use crate::pkgrepo::models;
 use crate::qemu::{self, TestRun};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
-const USAGE: &str = "usage: cargo xtask release-boot --image PATH --model PATH|download [--accel kvm] [--timeout SECS]";
-/// Three starts, an import, an answer and the typing: about a minute under KVM.
+const USAGE: &str = "usage: cargo xtask release-boot --image PATH --model PATH|download:ID [--accel kvm] [--timeout SECS]";
+/// Besides the case's limits, each at its longest: three starts and the typing,
+/// about a minute under KVM.
 const DEFAULT_TIMEOUT_S: u64 = 300;
-/// `--model download`: no import disk, and the same steps with the model
-/// downloaded from Hugging Face inside the system ([`RELEASE_DOWNLOAD`]). It
+/// `--model download:ID`: no import disk, and the same steps with the catalog's
+/// model `ID` downloaded from Hugging Face inside the system ([`download`]). It
 /// needs the internet, so only `release-boot-weekly.yml` runs it.
-const DOWNLOAD: &str = "download";
+const DOWNLOAD: &str = "download:";
 
 struct Args {
     image: PathBuf,
@@ -65,11 +66,11 @@ fn parse(args: &[String]) -> Result<Args, String> {
 
 pub fn main(args: &[String]) -> Result<(), String> {
     let args = parse(args)?;
-    let signed = models::release_test()?.remove(0);
-    let download = args.model == Path::new(DOWNLOAD);
-    let length = match download {
-        true => signed.length,
-        false => fs::metadata(&args.model)
+    let id = args.model.to_str().and_then(|m| m.strip_prefix(DOWNLOAD));
+    let signed = models::chat(id.unwrap_or(models::RELEASE_TEST))?;
+    let length = match id {
+        Some(_) => signed.length,
+        None => fs::metadata(&args.model)
             .map_err(|e| format!("cannot read {}: {e}", args.model.display()))?
             .len(),
     };
@@ -85,13 +86,19 @@ pub fn main(args: &[String]) -> Result<(), String> {
         fs::canonicalize(path).map_err(|e| format!("cannot find {}: {e}", path.display()))
     };
     let image = absolute(&args.image)?;
-    let (case, model, got, from) = match download {
-        true => (&RELEASE_DOWNLOAD, None, "downloaded", "from Hugging Face"),
-        false => {
+    let (case, model, got, from) = match id {
+        Some(_) => (download(&signed), None, "downloaded", "from Hugging Face"),
+        None => {
             let model = Some(absolute(&args.model)?);
-            (&RELEASE_BOOT, model, "imported", "as the import disk")
+            (RELEASE_BOOT, model, "imported", "as the import disk")
         }
     };
+    // A download fills the sparse image twice, as it comes and as it is stored;
+    // 1 GiB more for the rest of what the system writes.
+    let need = id.map_or(0, |_| 2 * signed.length + (1 << 30));
+    if crate::models::free_bytes(&image).is_some_and(|free| free < need) {
+        return Err(format!("the image needs {need} bytes free here"));
+    }
     let target_dir = crate::workspace_root().join("target");
     fs::create_dir_all(&target_dir).map_err(|e| format!("cannot make target/: {e}"))?;
     let qemu = crate::find_qemu()?;
@@ -113,9 +120,9 @@ pub fn main(args: &[String]) -> Result<(), String> {
         signed.id
     );
     let run = TestRun {
-        case,
+        case: &case,
         accel,
-        timeout: args.timeout,
+        timeout: args.timeout + case.limits.iter().map(|limit| limit.most).sum::<Duration>(),
         monitor,
         qmp: None,
         exact: Vec::new(),
@@ -136,7 +143,8 @@ pub fn main(args: &[String]) -> Result<(), String> {
 
 /// The release boot's QEMU arguments, short of the monitor: `image` as the
 /// boot disk, `model` (`model_len` bytes) as the import disk, if any, no `-no-reboot`,
-/// and the guest memory a person importing that model would get.
+/// and the guest memory a person importing that model would get, or for a model
+/// bigger than the case's own the 6 GB the README gives the VM.
 fn qemu_args(
     firmware: &crate::Firmware,
     accel: Accel,
@@ -148,7 +156,10 @@ fn qemu_args(
     // (#1960), does not fit it, and Models sizes a person's VM by
     // `kabi::model::guest_mib`, so this boot gets what theirs would.
     let sizing = Sizing {
-        mem_mib: Some(crate::disk::memory_mib_for(model_len)),
+        mem_mib: Some(match model_len > MODEL_BYTES {
+            true => 6 << 10,
+            false => crate::disk::memory_mib_for(model_len),
+        }),
         ..Sizing::default()
     };
     let mut args = qemu::args(firmware, accel, true, None, sizing);
@@ -196,7 +207,8 @@ mod tests {
 
     #[test]
     fn the_case_waits_on_named_lines_and_stops_on_its_lines() {
-        for case in [&RELEASE_BOOT, &RELEASE_DOWNLOAD] {
+        let small = models::chat(models::RELEASE_TEST).unwrap();
+        for case in [&RELEASE_BOOT, &download(&small)] {
             assert!(case.stops);
             assert_eq!(case.keys.len(), case.keys_on.len());
             assert!(case.expect.iter().all(|text| !text.is_empty()));
@@ -207,10 +219,13 @@ mod tests {
         }
     }
 
-    /// The two stages the download boot changes, by number, are the import's.
+    /// The two stages the download boot changes, by number, are the import's,
+    /// and for its model nothing else changes. The default model's boot waits
+    /// for that model, and the release's disk holds the download.
     #[test]
-    fn the_download_boot_changes_only_how_the_model_comes() {
-        let (import, download) = (&RELEASE_BOOT, &RELEASE_DOWNLOAD);
+    fn the_download_boot_changes_only_the_model_and_how_it_comes() {
+        let small = models::chat(models::RELEASE_TEST).unwrap();
+        let (import, download) = (&RELEASE_BOOT, &download(&small));
         assert!(import.keys[1].ends_with(&["i", "m", "p", "o", "r", "t", "ret"]));
         assert_eq!(import.keys_on[3], "updated: imported ");
         for n in 0..import.keys.len() {
@@ -221,13 +236,20 @@ mod tests {
                 "stage {n}"
             );
         }
+        let catalog = crate::models::catalog::Catalog::load().unwrap();
+        let default = models::chat(&catalog.default).unwrap();
+        let case = super::download(&default);
+        assert_eq!(case.keys_on[6], "updated: model 3605803b982c kept");
+        assert!(case.keys[3].ends_with(&["2", "5", "0", "7", "ret"]));
+        let need = modelchan::fetch::disk_need(default.length, 0);
+        assert!(need < crate::image::slots::RELEASE_DATA_MIB << 20);
     }
 
     /// The model the case waits for and times is the one it imports.
     #[test]
     fn the_case_names_the_model_the_catalog_pins() {
-        use crate::cases::release::{MODEL_BYTES, MODEL_KEPT};
-        let signed = models::release_test().unwrap().remove(0);
+        use crate::cases::release::MODEL_KEPT;
+        let signed = models::chat(models::RELEASE_TEST).unwrap();
         assert_eq!(MODEL_BYTES, signed.length);
         let kept = format!("updated: model {} kept", &signed.sha256[..12]);
         assert_eq!(MODEL_KEPT, kept);
@@ -242,7 +264,7 @@ mod tests {
             code: PathBuf::from("code.fd"),
             vars: PathBuf::from("target/ovmf-vars.fd"),
         };
-        let signed = models::release_test().unwrap().remove(0);
+        let signed = models::chat(models::RELEASE_TEST).unwrap();
         let args = |model| qemu_args(&firmware, Accel::Kvm, "r.img", model, signed.length).unwrap();
         let list = args(Some("m.gguf"));
         let mib = crate::disk::memory_mib_for(signed.length);

@@ -56,6 +56,8 @@ const IDLE_MS: u64 = 100;
 const CACHE_MIB: usize = 16;
 /// The largest cache fs takes: ADR 0004's ([`kaifs::cache::DEFAULT_BLOCKS`]).
 const MAX_CACHE_MIB: usize = 64;
+// The heap maps each piece of the cache apart ([`kaifs::cache::SLAB`]).
+const _: () = assert!(kaifs::cache::SLAB * kaifs::BLOCK >= kabi::heap::BIG_BYTES);
 
 /// The cache's size in MiB from fs's `cache_mib=` word, within 16 to 64.
 fn cache_mib(args: &str) -> usize {
@@ -214,8 +216,8 @@ fn main() -> i32 {
 }
 
 /// Hands the kernel the model `kai-modelhint 1` names, if it reserved room for
-/// one at boot (P2 task 10): its block runs in `kai-data`, 64 at a time. The
-/// kernel reads, checks and publishes it; NotFound means it waits for none.
+/// one at boot (P2 task 10): its block runs in `kai-data`, 64 MiB at a time.
+/// The kernel reads, checks and publishes it; NotFound means it waits for none.
 fn fill_model<D: kaifs::BlockDev>(server: &mut Server<D>, part: Handle) {
     let mut sector = [0u8; kabi::modelhint::SIZE];
     let hint = sys::part_read(part, 0, &mut sector)
@@ -240,8 +242,8 @@ fn fill_model<D: kaifs::BlockDev>(server: &mut Server<D>, part: Handle) {
         return;
     }
     let mut offset = 0;
-    for chunk in extents.chunks(64) {
-        match sys::model_fill(part, chunk, offset) {
+    for call in kaifs::sealed::fill_calls(&extents) {
+        match sys::model_fill(part, &call, offset) {
             Ok(filled) => offset = filled,
             // The boot used a kai-model disk or a boot module instead.
             Err(Error::NotFound) => return,
@@ -250,6 +252,8 @@ fn fill_model<D: kaifs::BlockDev>(server: &mut Server<D>, part: Handle) {
                 return;
             }
         }
+        // The next call's time starts at 0 after a sleep.
+        sys::sleep_ms(1);
     }
     println!(
         "fs: the model store's model is filled, {offset} of {} bytes",

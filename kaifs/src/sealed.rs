@@ -188,6 +188,20 @@ impl<D: BlockDev> Fs<D> {
     }
 }
 
+/// The `MODEL_FILL` calls `fs` makes for `extents`: the same blocks in the same
+/// order, at most 64 MiB a call. The kernel reads a call's blocks on `fs`'s
+/// time: with the default model in one call, that passed the 5 s a program may
+/// run without blocking, and `fs` was killed at the start.
+pub fn fill_calls(extents: &[(u64, u64)]) -> Vec<Vec<(u64, u64)>> {
+    const PIECE: u64 = SEALED_CHUNK / crate::BLOCK as u64;
+    let pieces = extents.iter().flat_map(|&(first, blocks)| {
+        let piece = move |at| (first + at, PIECE.min(blocks - at));
+        (0..blocks).step_by(PIECE as usize).map(piece)
+    });
+    let pieces: Vec<_> = pieces.collect();
+    pieces.chunks(32).map(<[_]>::to_vec).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,6 +251,22 @@ mod tests {
         checks(&mut fs).unwrap();
         assert!(repair(&mut fs).unwrap().is_empty());
         fs
+    }
+
+    /// The default model as one run, then a hundred short ones.
+    #[test]
+    fn a_fill_call_is_64_mib_at_most_and_the_calls_keep_every_block_in_order() {
+        let mut extents = vec![(1000, 2_497_281_120_u64.div_ceil(4096))];
+        extents.extend((0..100).map(|n| (n * 3000 + 7, n * 11 + 1)));
+        let calls = fill_calls(&extents);
+        for call in &calls {
+            assert!(call.len() <= 64, "MODEL_FILL refuses more runs");
+            assert!(call.iter().map(|run| run.1).sum::<u64>() <= (64 << 20) / 4096);
+        }
+        let blocks = |runs: &[(u64, u64)]| -> Vec<u64> {
+            runs.iter().flat_map(|&(at, n)| at..at + n).collect()
+        };
+        assert!(blocks(&calls.concat()) == blocks(&extents));
     }
 
     #[test]

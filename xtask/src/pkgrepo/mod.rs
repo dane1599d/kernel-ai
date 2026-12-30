@@ -312,12 +312,12 @@ fn swap(modules: &mut Vec<Module>, other: &mut Vec<Module>) -> Result<(), String
 }
 
 /// The repository `release-image --test-root` adds (P4 plan decision 3):
-/// `packages`, the built-in apps the image packs, and [`models::release_test`]
-/// in the `models` role, signed by a fresh test root. It is only for the case
+/// `packages`, the built-in apps the image packs, and the catalog's models in
+/// the `models` role, as a release's, signed by a fresh test root. It is only for the case
 /// that boots the release while no founder-signed repository is committed, so
 /// that boot installs the packaged apps as a release's does.
 pub fn release_test(packages: &[kaipkg::sign::Target]) -> Result<Vec<Module>, String> {
-    let models = models::release_test()?;
+    let models = models::catalog()?;
     let keys = Keys::generate()?;
     let repository = tuf::build_listed(packages, &models, &keys, unix_now()?)?;
     println!(
