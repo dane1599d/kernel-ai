@@ -1,9 +1,9 @@
 //! The Terminal app's window on `kai:ui` (ADR 0005 section 4): the scrollback as
 //! one row per line, drawn by its kind, and under it the input line with the
 //! shell's prompt as its label. The tree is rebuilt whole from the model after
-//! each event and [`diff`]ed against the last one, so only what changed goes to
-//! the host. "Clear" is bound to `terminal_window_clear`, so the agent sees the same
-//! words and tier as the button.
+//! each event, and `comp_ui_bind::Shown` sends the host only what changed.
+//! "Clear" is bound to `terminal_window_clear`, so the agent sees the same words
+//! and tier as the button.
 //!
 //! The input is not a child of the scrollback's column, so a new row never
 //! removes and puts it again, which would lose its focus and caret.
@@ -12,19 +12,19 @@
 
 extern crate alloc;
 
-mod tree;
-
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use comp_terminal::os::Os;
 use comp_terminal::span::{Kind, Span, wrap};
 use comp_terminal::{MAX_LINE, Phase, Source, Submitted, Terminal};
+pub use comp_ui_bind::tree::{Change, Entry, diff};
+use comp_ui_bind::tree::{entry, label, row, wide};
+use comp_ui_bind::{Shown, Sink};
 use uikit::style::{Tone, TypeStyle};
-use uikit::widget::{Axis, Layout, NodeId, ROOT, Size, TextField, UiEvent, Value, Widget};
-
-pub use tree::{Change, Entry, diff};
-use tree::{column, entry, label, padded, row, wide};
+use uikit::widget::{
+    Axis, Insets, Layout, NodeId, ROOT, TextField, UiError, UiEvent, Value, Widget,
+};
 
 pub const COLUMN: NodeId = 1;
 pub const SCROLL: NodeId = 2;
@@ -45,6 +45,8 @@ pub const SPAN_BASE: NodeId = 1000;
 const SLOTS: u32 = 16_000;
 /// The window's size when it opens, in logical px.
 pub const SIZE: (u16, u16) = (800, 520);
+/// The window's title.
+pub const TITLE: &str = "Terminal";
 /// Characters a line gets before it wraps: the window's width in JetBrains Mono
 /// 14 px, less its padding and scroll bar.
 pub const COLS: usize = 88;
@@ -60,10 +62,18 @@ const PLACEHOLDER: &str = "Type a command, or ask the AI";
 pub struct View {
     /// The text the input line should hold.
     pub draft: String,
-    /// The text the window's field holds now: what its last key left, or what
-    /// the last tree put there. It differs from `draft` just after a line is
-    /// sent, until the cleared draft reaches the window.
-    pub held: String,
+}
+
+fn column() -> Widget {
+    Widget::Stack { axis: Axis::Column }
+}
+
+fn padded(pad: u16, gap: u16) -> Layout {
+    Layout {
+        padding: Insets::all(pad),
+        gap,
+        ..wide()
+    }
 }
 
 fn tone(kind: Kind) -> Tone {
@@ -179,10 +189,7 @@ pub fn build(term: &Terminal, view: &View) -> Vec<Entry> {
     tree.push(entry(
         STATUS,
         FOOTER,
-        Layout {
-            width: Size::Fill(1),
-            ..Layout::FIT
-        },
+        wide(),
         label(
             &format!("{} · {} rows", status(term), spans.len()),
             TypeStyle::Small,
@@ -220,12 +227,20 @@ pub fn build(term: &Terminal, view: &View) -> Vec<Entry> {
     tree
 }
 
-/// The node that should take keyboard focus after `old` became `new`: the input
-/// line, when it has just appeared (the window opening, or a line answered).
-/// Never Stop: a key typed ahead, or a second Enter, must not stop the line.
-pub fn wants_focus(old: &[Entry], new: &[Entry]) -> Option<NodeId> {
-    let has = |tree: &[Entry]| tree.iter().any(|e| e.id == INPUT);
-    (has(new) && !has(old)).then_some(INPUT)
+/// Draws the window through `sink`: opens it if it is closed. The input line
+/// takes the keyboard focus when it has just appeared (the window opening, or a
+/// line answered). Never Stop: a key typed ahead, or a second Enter, must not
+/// stop the line.
+pub fn present(
+    shown: &mut Shown,
+    sink: &mut dyn Sink,
+    term: &Terminal,
+    view: &View,
+) -> Result<(), UiError> {
+    if term.takes_input() && !shown.holds(INPUT) {
+        shown.focus(INPUT);
+    }
+    shown.present(sink, TITLE, SIZE, build(term, view))
 }
 
 /// Handles one event from the window; whether the tree may have changed. A line
@@ -235,7 +250,6 @@ pub fn on_ui(term: &mut Terminal, os: &mut dyn Os, view: &mut View, e: &UiEvent)
         UiEvent::Changed(INPUT, Value::Text(text)) => {
             view.draft = text.chars().take(MAX_LINE).collect();
             // The field already shows it, so there is nothing to send.
-            view.held.clone_from(&view.draft);
             false
         }
         UiEvent::Submitted(INPUT) => {
@@ -278,41 +292,4 @@ pub fn type_line(term: &mut Terminal, view: &mut View, line: &str) -> Result<Str
         .map_err(|why| String::from(why.message()))?;
     view.draft = typed;
     Ok(String::from(comp_terminal::TYPED))
-}
-
-/// What to send to bring the window to the model's tree.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Next {
-    /// The tree, which becomes `shown` once the changes are sent.
-    pub tree: Vec<Entry>,
-    pub changes: Vec<Change>,
-    /// The node to give keyboard focus after the changes, if any.
-    pub focus: Option<NodeId>,
-}
-
-/// The changes from `shown`, the last tree sent, to the model's tree. `shown`'s
-/// input field is first set to what the window holds ([`View::held`]), because
-/// keys change the field without a tree being sent. Once the changes are sent,
-/// call [`View::sent`].
-pub fn next(shown: &mut [Entry], term: &Terminal, view: &View) -> Next {
-    if let Some(Entry {
-        widget: Widget::TextLine(field),
-        ..
-    }) = shown.iter_mut().find(|e| e.id == INPUT)
-    {
-        field.value.clone_from(&view.held);
-    }
-    let tree = build(term, view);
-    Next {
-        changes: diff(shown, &tree),
-        focus: wants_focus(shown, &tree),
-        tree,
-    }
-}
-
-impl View {
-    /// Notes that the window now holds the draft.
-    pub fn sent(&mut self) {
-        self.held.clone_from(&self.draft);
-    }
 }
