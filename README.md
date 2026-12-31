@@ -70,7 +70,7 @@ Open Terminal from Start and type these, one at a time. A question shows as a ca
 
 ### VirtualBox
 
-**Nobody has started the release image in VirtualBox yet, or tried the steps for Windows.** The commands below use the source build's settings, which have run there. Get the image and `SHA256SUMS` as in step 1, but not the model.
+**When this was written, nobody had started the release image in VirtualBox, or tried the steps for Windows.** The commands below use the source build's settings, which have run there. Get the image and `SHA256SUMS` as in step 1, but not the model.
 
 On Windows, open PowerShell in the folder that holds the two files. Type the first line below in every new PowerShell window, so that it finds `VBoxManage`. The second prints the image's checksum: compare it with the one in `SHA256SUMS`.
 
@@ -118,7 +118,7 @@ Start, type `update` and answer Run on the card that names the release; if no ca
 
 - **Real PCs** do not work: there is no installer and no driver for a real network card. USB sticks do not work either. Also missing: web browser, mail, office apps, sound, clipboard, keyboard layouts other than US, a login, disk encryption, search by meaning.
 - **`install`** works only for an app Kai just wrote; there is no app store. Lasting goals for Kai do not work.
-- **Tests** start this image in QEMU with KVM on Linux, import a smaller model (Qwen3-0.6B), ask it a question and restart. Once a week a second test downloads that model from Hugging Face instead. The default model was downloaded this way too, in runs started by hand on GitHub's runners, and answered; otherwise it is scored outside the virtual machine. An update from a disk is tested in QEMU on a small test disk, not on this image. Web pages come from a test server. Never tried: importing the default model from a disk, a Mac, the image or an update in VirtualBox, a real power cut during an update.
+- **Tests** start this image in QEMU with KVM on Linux, import a smaller model (Qwen3-0.6B), ask it a question and restart. Once a week a second test downloads that model from Hugging Face instead. The default model was downloaded this way too, in runs started by hand on GitHub's runners, and answered; otherwise it is scored outside the virtual machine. An update from a disk is tested in QEMU on a small test disk, not on this image. Web pages come from a test server. Not tried when this was written: importing the default model from a disk, a Mac, the image or an update in VirtualBox, a real power cut during an update.
 
 ### Build and test it from source
 

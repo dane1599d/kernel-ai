@@ -4,7 +4,7 @@
 
 /// The last milestone merged (docs/roadmap.md), a banner field only.
 pub const MILESTONE: &str = "M10a";
-/// The workspace's one version (ADR 0009 D7): `0.1.0-dev` until the v0.1 tag.
+/// The workspace's one version (ADR 0009 D7): the release tag's, without its `v`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The commit, when xtask built the kernel.
 pub const COMMIT: &str = match option_env!("KAI_COMMIT") {

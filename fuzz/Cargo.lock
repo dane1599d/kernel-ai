@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "acpitables"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "adler2"
@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "agentabi"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "kabi",
  "nethosts",
@@ -57,7 +57,7 @@ dependencies = [
 
 [[package]]
 name = "agentid"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "agentabi",
  "kaiagent",
@@ -91,11 +91,11 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
 name = "amdvi"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "appabi"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "arbitrary"
@@ -174,11 +174,11 @@ dependencies = [
 
 [[package]]
 name = "bootslot"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "bpe"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "gguf",
 ]
@@ -226,7 +226,7 @@ checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
 
 [[package]]
 name = "captable"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "kabi",
 ]
@@ -291,7 +291,7 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "comp-models"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "const-oid"
@@ -351,7 +351,7 @@ checksum = "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae"
 
 [[package]]
 name = "cpufeat"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "cpufeatures"
@@ -526,7 +526,7 @@ checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 
 [[package]]
 name = "deskcore"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "deskgeom",
  "gfx2d",
@@ -540,11 +540,11 @@ dependencies = [
 
 [[package]]
 name = "deskgeom"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "devkit"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "digest"
@@ -571,7 +571,7 @@ dependencies = [
 
 [[package]]
 name = "diskmap"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "ecdsa"
@@ -644,7 +644,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "espfat"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "ff"
@@ -685,7 +685,7 @@ dependencies = [
 
 [[package]]
 name = "fsproto"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "minicbor",
 ]
@@ -760,7 +760,7 @@ dependencies = [
 
 [[package]]
 name = "gfx2d"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "harfrust",
  "libm",
@@ -772,7 +772,7 @@ dependencies = [
 
 [[package]]
 name = "gguf"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "ghash"
@@ -785,7 +785,7 @@ dependencies = [
 
 [[package]]
 name = "goalcore"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "group"
@@ -834,7 +834,7 @@ dependencies = [
 
 [[package]]
 name = "hda"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "devkit",
 ]
@@ -886,7 +886,7 @@ dependencies = [
 
 [[package]]
 name = "infer"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "bpe",
  "gguf",
@@ -933,7 +933,7 @@ dependencies = [
 
 [[package]]
 name = "kabi"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "bitflags 2.13.2",
 ]
@@ -951,11 +951,11 @@ dependencies = [
 
 [[package]]
 name = "kaibundle"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "kaifs"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "seahash",
  "zerocopy",
@@ -967,7 +967,7 @@ version = "0.0.0"
 
 [[package]]
 name = "kailink"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "wasm-encoder",
  "wasmparser",
@@ -975,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "kaimem"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "agentabi",
  "textsafe",
@@ -983,7 +983,7 @@ dependencies = [
 
 [[package]]
 name = "kainet"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "brotli-decompressor",
@@ -1057,7 +1057,7 @@ dependencies = [
 
 [[package]]
 name = "kaipkg"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "agentabi",
  "ed25519-compact",
@@ -1073,7 +1073,7 @@ dependencies = [
 
 [[package]]
 name = "kaiprofile"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "kaituf"
@@ -1124,7 +1124,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "livecore"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "appabi",
  "kabi",
@@ -1133,7 +1133,7 @@ dependencies = [
 
 [[package]]
 name = "llmproto"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "agentabi",
  "kabi",
@@ -1151,7 +1151,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "look"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "libm",
 ]
@@ -1199,7 +1199,7 @@ dependencies = [
 
 [[package]]
 name = "modelchan"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "comp-models",
  "fsproto",
@@ -1209,18 +1209,18 @@ dependencies = [
 
 [[package]]
 name = "netcore"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "smoltcp",
 ]
 
 [[package]]
 name = "netdest"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "nethosts"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "no-std-compat"
@@ -1281,7 +1281,7 @@ dependencies = [
 
 [[package]]
 name = "nvme"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "once_cell"
@@ -1441,11 +1441,11 @@ dependencies = [
 
 [[package]]
 name = "promptcore"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "quant"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "cpufeat",
 ]
@@ -1654,7 +1654,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "sched"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "seahash"
@@ -1664,7 +1664,7 @@ checksum = "1c107b6f4780854c8b126e228ea8869f4d7b71260f962fefb57b996b8959ba6b"
 
 [[package]]
 name = "searchcore"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "fsproto",
  "infer",
@@ -1688,7 +1688,7 @@ dependencies = [
 
 [[package]]
 name = "semindex"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "bpe",
  "diskmap",
@@ -1782,7 +1782,7 @@ dependencies = [
 
 [[package]]
 name = "shellcore"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "agentabi",
  "agentid",
@@ -1945,7 +1945,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "surfabi"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "kabi",
 ]
@@ -1985,7 +1985,7 @@ dependencies = [
 
 [[package]]
 name = "termcore"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "look",
  "pc-keyboard",
@@ -1993,7 +1993,7 @@ dependencies = [
 
 [[package]]
 name = "textsafe"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "thin-vec"
@@ -2083,7 +2083,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "uelf"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "unicode-ident"
@@ -2202,7 +2202,7 @@ dependencies = [
 
 [[package]]
 name = "webtext"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "textsafe",
 ]
@@ -2311,7 +2311,7 @@ dependencies = [
 
 [[package]]
 name = "xhci"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "devkit",
 ]
