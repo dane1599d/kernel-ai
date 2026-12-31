@@ -6,7 +6,7 @@ An x86_64 operating system written from scratch in Rust, with a language model t
 
 - **The model can be brought in.** Attach its file as a disk and type `models import`, or type `models download qwen3-4b-2507` and the system fetches it from Hugging Face. Either way it is checked against the list signed with this release.
 - **Updates.** If a later release comes with an update file, attach it as a disk and type `update`. None is published yet. If the new release fails to start, the old one comes back. Leave the computer on for 40 minutes once after an update, or the old release comes back after three short starts and the settings and apps changed since are undone.
-- **Desktop.** A Start menu and a taskbar. Most questions Kai asks can now be answered on the desktop, not only on the full-screen console. `restart` works from inside.
+- **Desktop.** A Start menu and a taskbar. Select a text file in Files and press Open, and the Editor shows it (no spaces in its name or its folders' names). Most questions Kai asks can now be answered on the desktop, not only on the full-screen console. `restart` works from inside.
 - **Kai** remembers facts you ask it to, reads the text of a web page from a site you name, and searches your files by keyword. In this project's test of 50 requests that need a short script, the default model got 47 right.
 - **Apps Kai writes now open**, after you allow the install, with four installed at a time. `remove` takes one out and `undo` brings it back.
 - **Network.** HTTPS works, with the server's certificate checked.

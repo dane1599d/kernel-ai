@@ -4,7 +4,7 @@ Kernel AI is an x86_64 operating system written from scratch in Rust, with a lan
 
 ## What it can do today
 
-- **Desktop.** Windows, a Start menu, a taskbar, and a side pane for Kai, the assistant. The apps are Terminal, Files, Notes, Settings, System Monitor, Models and a text Editor.
+- **Desktop.** Windows, a Start menu, a taskbar, and a side pane for Kai, the assistant. The apps are Terminal, Files, Notes, Settings, System Monitor, Models and a text Editor. Select a text file in Files and press Open, and the Editor shows it (no spaces in its name or its folders' names).
 - **Kai answers and acts.** Type a request in plain words, and Kai answers or runs an action: find, move or trash a file, change a setting, start or stop a service, use one of the apps. In this project's test of 50 requests that need a short script, the default model got 47 right. Kai also remembers facts you ask it to; Settings lists them and can forget them.
 - **Kai writes small apps** in C. An app opens once you allow its install. You can have four at once; `remove <name>` takes one out. They have no network and no files, and what you type in one is gone after a restart.
 - **Kai reads a web page** from a site you name, as text, and answers from about the first 4 KB of it. A page over 64 KB is refused.
