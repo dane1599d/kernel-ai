@@ -50,7 +50,7 @@ Changing the kernel or the supervisor's core means a rebuild and a reboot. A liv
 | **P1** | Agent core: actions, tiers, consent, log, undo | Done 2026-10-27 ([plan](history/p1-agent-core.md)) | |
 | **P2** | Files and storage | Done 2026-11-04 ([plan](history/p2-files-storage.md)) | 25 MB/s against a 50 MB/s target, accepted for v0.1 |
 | **P3** | Desktop | Done 2026-11-03 ([plan](plans/p3-desktop.md)); the taskbar, Start and Kai's pane came later | Clipboard; a choice of keyboard layout |
-| **P4** | Built-in apps and the first release | The apps are done; the release is not out ([plan](plans/p4-apps.md)) | Signing keys. Without them a release cannot bring in a model or take an update |
+| **P4** | Built-in apps and the first release | The apps are done ([plan](plans/p4-apps.md)). The first full release is v0.2.0, on the [Releases page](https://github.com/dane1599d/kernel-ai/releases) once it is published | |
 | **P5** | Secure networking | Partly; its plan closed 2026-11-18 ([plan](plans/p5-networking.md)). Kai reads a web page, and `models download` fetches a model from Hugging Face | Nothing in the OS starts an online install or an online update, and there is no public update site. No built-in app reaches a site; the per-site question for apps is tested only with a test app |
 | **Packages** | `install`, signed packages | Partly ([ADR 0011](adr/0011-packages.md)) | `install` and `remove` work only for an app Kai built, and there is nowhere to install others from. Only the built-in apps, and apps Kai builds, are real packages |
 | **Kai builds apps** | Kai writes a C app on request, and it opens once you allow its install | Done ([plan](history/kai-builds-apps.md)) | Four at a time. Such an app has no network and no files, and after a restart it opens without what was typed in it |
@@ -63,7 +63,7 @@ Changing the kernel or the supervisor's core means a rebuild and a reboot. A liv
 ## 4. Releases
 
 - **v0.1.0-rc.1** came out on 2026-11-14. There will be no v0.1.0: on 2026-12-30 the founder chose one release from `main` in its place, "Yes, today's version" ([row](decisions/rows/2026-12-30-one-release-from-main.md)). The branch `release/v0.1` stays as it is.
-- **v0.2.0, the next release**, in a VM: `main` as it is, which is P1-P5 as far as section 3 says, with M10a. It waits on the founder's [key setup](release/root-ceremony.md) and [the checklist](plans/p4-apps.md#35-the-v01-checklist).
+- **v0.2.0**, the first full release, in a VM: made from `main`, with P1-P5 as far as section 3 says, and M10a. It is on the [Releases page](https://github.com/dane1599d/kernel-ai/releases) once it is published. [The checklist](plans/p4-apps.md#35-the-v01-checklist) says what has to hold before its tag.
 - **P6**, existing apps and a browser, is not in v0.2.0. Its plan is not approved, so no release is set for it.
 - **v0.3, "on real hardware"**: P7 on the founder's PC.
 - **v1.0**: P8 and more hardware.
