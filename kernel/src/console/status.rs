@@ -206,7 +206,7 @@ pub fn paint_brand(fb: Fb, layout: &Layout) {
     );
 }
 
-/// `0.1.0-dev M10a`, without the heap, which does not exist yet at boot.
+/// `0.2.0 M10a`, without the heap, which does not exist yet at boot.
 fn format_version() -> Short {
     let mut out = Short::default();
     for part in [version::VERSION, " ", version::MILESTONE] {

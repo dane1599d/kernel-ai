@@ -62,7 +62,7 @@ Changing the kernel or the supervisor's core means a rebuild and a reboot. A liv
 
 ## 4. Releases
 
-- **v0.1.0-rc.1** came out on 2026-11-14. There will be no v0.1.0: on 2026-12-30 the founder chose one release from `main` in its place ([row](decisions/rows/2026-12-30-one-release-from-main.md)). The branch `release/v0.1` stays as it is.
+- **v0.1.0-rc.1** came out on 2026-11-14. There will be no v0.1.0: on 2026-12-30 the founder chose one release from `main` in its place, "Yes, today's version" ([row](decisions/rows/2026-12-30-one-release-from-main.md)). The branch `release/v0.1` stays as it is.
 - **v0.2.0, the next release**, in a VM: `main` as it is, which is P1-P5 as far as section 3 says, with M10a. It waits on the founder's [key setup](release/root-ceremony.md) and [the checklist](plans/p4-apps.md#35-the-v01-checklist).
 - **P6**, existing apps and a browser, is not in v0.2.0. Its plan is not approved, so no release is set for it.
 - **v0.3, "on real hardware"**: P7 on the founder's PC.

@@ -24,7 +24,7 @@ There is no update from v0.1.0-rc.1. Files saved in its image stay in that image
 
 ## Known limits
 
-- Virtual machines only: no installer, no driver for a real network card, no USB sticks.
+- Virtual machines only: this project has not tried it on a real computer. There is no installer, no driver for a real network card, and no USB sticks.
 - Tested in QEMU with KVM on Linux, with the small model Qwen3-0.6B, imported from a disk; a weekly test downloads it from Hugging Face instead. The default model, Qwen3-4B, was downloaded this way too, in runs started by hand on GitHub's runners, and answered. Importing it from a disk has not been tested.
 - Nobody has started this image in VirtualBox, or tried it on a Mac, where Kai will probably be too slow to answer.
 - In a test in November 2026 the clock of a VirtualBox machine jumped ahead by at least two minutes, and the cause was not found. If the date is wrong, restart.

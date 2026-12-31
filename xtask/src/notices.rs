@@ -502,7 +502,7 @@ mod tests {
     #[test]
     fn the_image_line_names_the_workspace_version() {
         let line = image_line(&crate::workspace_root());
-        assert!(line.starts_with("Kernel AI 0.1.0-dev (commit "), "{line}");
+        assert!(line.starts_with("Kernel AI 0.2.0 (commit "), "{line}");
     }
 
     #[test]

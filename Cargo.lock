@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "acpitables"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "addr2line"
@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "agentabi"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "kabi",
  "nethosts",
@@ -73,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "agentid"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "agentabi",
  "agentsched",
@@ -134,7 +134,7 @@ checksum = "c880a97d28a3681c0267bd29cff89621202715b065127cd445fa0f0fe0aa2880"
 
 [[package]]
 name = "amdvi"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "anyhow"
@@ -144,7 +144,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "appabi"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "arrayref"
@@ -223,11 +223,11 @@ dependencies = [
 
 [[package]]
 name = "bootslot"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "bpe"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "gguf",
 ]
@@ -287,7 +287,7 @@ checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
 
 [[package]]
 name = "captable"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "kabi",
 ]
@@ -304,7 +304,7 @@ dependencies = [
 
 [[package]]
 name = "ccserve"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "agentabi",
  "kabi",
@@ -369,14 +369,14 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "comp-agent-fixture"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "wit-bindgen 0.63.0",
 ]
 
 [[package]]
 name = "comp-editor-ui"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "comp-ui-bind",
  "deskcore",
@@ -392,7 +392,7 @@ dependencies = [
 
 [[package]]
 name = "comp-editor-window"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "appabi",
  "comp-editor-ui",
@@ -409,14 +409,14 @@ dependencies = [
 
 [[package]]
 name = "comp-files"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "appabi",
 ]
 
 [[package]]
 name = "comp-files-ui"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "agentabi",
  "comp-files",
@@ -433,7 +433,7 @@ dependencies = [
 
 [[package]]
 name = "comp-files-window"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "appabi",
  "comp-files",
@@ -449,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "comp-grant-fixture"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "comp-ui-bind",
  "compsdk",
@@ -461,11 +461,11 @@ dependencies = [
 
 [[package]]
 name = "comp-models"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "comp-models-ui"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "comp-models",
  "comp-ui-bind",
@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "comp-models-window"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "appabi",
  "comp-models",
@@ -498,14 +498,14 @@ dependencies = [
 
 [[package]]
 name = "comp-monitor"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "systemabi",
 ]
 
 [[package]]
 name = "comp-monitor-ui"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "comp-monitor",
  "comp-ui-bind",
@@ -521,7 +521,7 @@ dependencies = [
 
 [[package]]
 name = "comp-monitor-window"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "appabi",
  "comp-monitor",
@@ -538,7 +538,7 @@ dependencies = [
 
 [[package]]
 name = "comp-net-fixture"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "compsdk",
  "livecore",
@@ -548,7 +548,7 @@ dependencies = [
 
 [[package]]
 name = "comp-notes"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "compsdk",
  "kabi",
@@ -558,7 +558,7 @@ dependencies = [
 
 [[package]]
 name = "comp-notes-bad"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "comp-notes",
  "compsdk",
@@ -566,7 +566,7 @@ dependencies = [
 
 [[package]]
 name = "comp-notes-ui"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "comp-notes",
  "comp-ui-bind",
@@ -583,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "comp-notes-v1"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "comp-notes",
  "compsdk",
@@ -592,7 +592,7 @@ dependencies = [
 
 [[package]]
 name = "comp-notes-window"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "comp-notes",
  "comp-notes-ui",
@@ -604,7 +604,7 @@ dependencies = [
 
 [[package]]
 name = "comp-settings"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "kaiprofile",
  "look",
@@ -612,7 +612,7 @@ dependencies = [
 
 [[package]]
 name = "comp-settings-ui"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "comp-settings",
  "comp-ui-bind",
@@ -628,7 +628,7 @@ dependencies = [
 
 [[package]]
 name = "comp-settings-window"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "appabi",
  "comp-settings",
@@ -646,7 +646,7 @@ dependencies = [
 
 [[package]]
 name = "comp-terminal"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "minicbor",
  "termcore",
@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "comp-terminal-ui"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "comp-terminal",
  "comp-ui-bind",
@@ -671,7 +671,7 @@ dependencies = [
 
 [[package]]
 name = "comp-terminal-window"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "appabi",
  "comp-terminal",
@@ -686,7 +686,7 @@ dependencies = [
 
 [[package]]
 name = "comp-ui-bind"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "compsdk",
  "uikit",
@@ -695,11 +695,11 @@ dependencies = [
 
 [[package]]
 name = "comp-viewbench"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "comp-wait-fixture"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "comp-ui-bind",
  "compsdk",
@@ -711,7 +711,7 @@ dependencies = [
 
 [[package]]
 name = "compsdk"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "kabi",
  "minicbor",
@@ -792,7 +792,7 @@ checksum = "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae"
 
 [[package]]
 name = "cpufeat"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "cpufeatures"
@@ -975,7 +975,7 @@ checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 
 [[package]]
 name = "deskcore"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "deskgeom",
  "gfx2d",
@@ -991,15 +991,15 @@ dependencies = [
 
 [[package]]
 name = "deskgeom"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "devkit"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "devmatch"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "digest"
@@ -1026,7 +1026,7 @@ dependencies = [
 
 [[package]]
 name = "diskmap"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "ecdsa"
@@ -1072,7 +1072,7 @@ dependencies = [
 
 [[package]]
 name = "editcore"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "kabi",
  "livecore",
@@ -1120,7 +1120,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "espfat"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "fallible-iterator"
@@ -1178,14 +1178,14 @@ dependencies = [
 
 [[package]]
 name = "fsproto"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "minicbor",
 ]
 
 [[package]]
 name = "fsserve"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "fsproto",
  "kabi",
@@ -1252,7 +1252,7 @@ dependencies = [
 
 [[package]]
 name = "gfx2d"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "harfrust",
  "libm",
@@ -1265,11 +1265,11 @@ dependencies = [
 
 [[package]]
 name = "gfxcore"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "gguf"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "ghash"
@@ -1291,7 +1291,7 @@ dependencies = [
 
 [[package]]
 name = "goalcore"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "group"
@@ -1349,7 +1349,7 @@ dependencies = [
 
 [[package]]
 name = "hda"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "devkit",
 ]
@@ -1425,7 +1425,7 @@ dependencies = [
 
 [[package]]
 name = "infer"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "bpe",
  "gguf",
@@ -1446,7 +1446,7 @@ dependencies = [
 
 [[package]]
 name = "installer"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "bootslot",
  "diskmap",
@@ -1474,7 +1474,7 @@ dependencies = [
 
 [[package]]
 name = "kabi"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "bitflags 2.13.2",
 ]
@@ -1492,14 +1492,14 @@ dependencies = [
 
 [[package]]
 name = "kaibundle"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "sha2 0.11.1",
 ]
 
 [[package]]
 name = "kaifs"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "seahash",
  "zerocopy",
@@ -1514,7 +1514,7 @@ dependencies = [
 
 [[package]]
 name = "kailink"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "wasm-encoder",
  "wasmi",
@@ -1523,7 +1523,7 @@ dependencies = [
 
 [[package]]
 name = "kaimem"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "agentabi",
  "textsafe",
@@ -1531,7 +1531,7 @@ dependencies = [
 
 [[package]]
 name = "kainet"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "brotli",
@@ -1562,7 +1562,7 @@ dependencies = [
 
 [[package]]
 name = "kaipkg"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "agentabi",
  "ed25519-compact",
@@ -1581,11 +1581,11 @@ dependencies = [
 
 [[package]]
 name = "kaiprofile"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "kaiscsi"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "kaituf"
@@ -1599,7 +1599,7 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "acpitables",
  "amdvi",
@@ -1682,11 +1682,11 @@ checksum = "29363c0f37e66e18575fadf7141c56ee7ea04ae5fecbeb25eff303f77af203a9"
 
 [[package]]
 name = "linetable"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "livecore"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "appabi",
  "kabi",
@@ -1695,7 +1695,7 @@ dependencies = [
 
 [[package]]
 name = "llmproto"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "agentabi",
  "infer",
@@ -1724,14 +1724,14 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "look"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "libm",
 ]
 
 [[package]]
 name = "maintcore"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "supervise",
 ]
@@ -1789,11 +1789,11 @@ dependencies = [
 
 [[package]]
 name = "mm"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "modelchan"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "comp-models",
  "fsproto",
@@ -1804,18 +1804,18 @@ dependencies = [
 
 [[package]]
 name = "netcore"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "smoltcp",
 ]
 
 [[package]]
 name = "netdest"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "nethosts"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "no-std-compat"
@@ -1882,7 +1882,7 @@ dependencies = [
 
 [[package]]
 name = "nvme"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "object"
@@ -1939,7 +1939,7 @@ checksum = "73c53b65bbadd653c9d125e745d2659a3a060539b17d96ab1c59f9f5bfdacce5"
 
 [[package]]
 name = "pci"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "pci_types",
 ]
@@ -2080,11 +2080,11 @@ dependencies = [
 
 [[package]]
 name = "promptcore"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "quant"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "cpufeat",
 ]
@@ -2249,7 +2249,7 @@ dependencies = [
 
 [[package]]
 name = "rtc"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "tzcore",
 ]
@@ -2328,7 +2328,7 @@ dependencies = [
 
 [[package]]
 name = "sched"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "scopeguard"
@@ -2344,7 +2344,7 @@ checksum = "1c107b6f4780854c8b126e228ea8869f4d7b71260f962fefb57b996b8959ba6b"
 
 [[package]]
 name = "searchcore"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "fsproto",
  "infer",
@@ -2369,7 +2369,7 @@ dependencies = [
 
 [[package]]
 name = "semindex"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "bpe",
  "diskmap",
@@ -2463,7 +2463,7 @@ dependencies = [
 
 [[package]]
 name = "shellcore"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "agentabi",
  "agentid",
@@ -2640,7 +2640,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "supervise"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "agentabi",
  "agentid",
@@ -2653,7 +2653,7 @@ dependencies = [
 
 [[package]]
 name = "surfabi"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "kabi",
 ]
@@ -2693,7 +2693,7 @@ dependencies = [
 
 [[package]]
 name = "systemabi"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "llmproto",
 ]
@@ -2710,7 +2710,7 @@ dependencies = [
 
 [[package]]
 name = "termcore"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "look",
  "pc-keyboard",
@@ -2718,7 +2718,7 @@ dependencies = [
 
 [[package]]
 name = "textsafe"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "thin-vec"
@@ -2820,15 +2820,15 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "tzcore"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "uelf"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "uikit"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "uipaint"
@@ -2871,7 +2871,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "updatenet"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "bootslot",
  "kabi",
@@ -2884,7 +2884,7 @@ dependencies = [
 
 [[package]]
 name = "user"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "agentabi",
  "agentsched",
@@ -2973,7 +2973,7 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "wasihost"
-version = "0.1.0-dev"
+version = "0.2.0"
 
 [[package]]
 name = "wasip2"
@@ -3053,7 +3053,7 @@ dependencies = [
 
 [[package]]
 name = "wasmhost"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "appabi",
  "deskcore",
@@ -3169,7 +3169,7 @@ dependencies = [
 
 [[package]]
 name = "webtext"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "textsafe",
 ]
@@ -3395,7 +3395,7 @@ dependencies = [
 
 [[package]]
 name = "xhci"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "devkit",
  "kaiscsi",
@@ -3403,7 +3403,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0-dev"
+version = "0.2.0"
 dependencies = [
  "addr2line",
  "agentabi",

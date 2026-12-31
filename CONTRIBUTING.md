@@ -1,6 +1,6 @@
 # Contributing to Kernel AI
 
-Thank you for helping. Kernel AI is pre-release (`0.1.0-dev`), so please open an issue to talk about a change before you start a large one.
+Thank you for helping. Kernel AI is early work (version 0.2.0), so please open an issue to talk about a change before you start a large one.
 
 ## Licence: what you contribute is MPL-2.0
 
