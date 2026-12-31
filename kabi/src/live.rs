@@ -190,6 +190,11 @@ pub const NOTICE_TICKET: u32 = 0;
 /// by the OS, the AI, the Terminal or an undo): sent to an app whose package
 /// declares `fs_list` among its effects, once however many changes came.
 pub const NOTICE_FILES: &str = "files changed";
+/// The Files app's effect for Open on a file: the shell has the Editor show it.
+/// Not a registry row, so nothing the AI calls reaches it.
+pub const SHELL_EDIT: &str = "shell_edit";
+/// The one app that may ask for it: the plan line's name.
+pub const FILES_APP: &str = "files-window";
 /// Longest version label, `[a-z0-9-]{1,16}`.
 pub const MAX_LABEL: usize = 16;
 /// Largest artifact (module, manifest and source together).

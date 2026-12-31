@@ -1,10 +1,14 @@
 //! Grants hold only for the image's own versions of a component.
 
 use crate::grants::{FromImage, Grants, MAX_IMAGE_VERSIONS, is_boot_label};
+use livecore::txn::{Effect, Txn};
+use uikit::geom::Point;
+use uikit::input::{Input, Key, Mods};
 
 const SETTINGS: Grants = Grants {
     settings: true,
     shell_line: false,
+    open_file: false,
     system: false,
     models: false,
     edit: false,
@@ -68,16 +72,61 @@ fn an_instance_says_what_it_was_granted() {
 }
 
 #[test]
-fn the_terminals_user_effects_follow_the_same_rule() {
-    let terminal = Grants {
+fn the_terminals_and_files_user_effects_follow_the_same_rule() {
+    let both = Grants {
         shell_line: true,
+        open_file: true,
         ..Grants::default()
     };
     let mut image = FromImage::default();
     image.fetched("1", [1; 32]);
     image.fetched("e2", [2; 32]);
-    assert!(image.grants_for(&[1; 32], terminal).shell_line);
-    assert!(!image.grants_for(&[2; 32], terminal).shell_line);
+    image.fetched("p-0123456789ab", [3; 32]);
+    assert_eq!(image.grants_for(&[1; 32], both), both);
+    assert_eq!(image.grants_for(&[2; 32], both), Grants::default());
+    assert_eq!(image.grants_for(&[3; 32], both), Grants::default());
+}
+
+#[test]
+fn only_a_lone_shell_edit_goes_as_the_persons_from_files() {
+    let call = |name: &&str| Effect::Call {
+        name: (*name).into(),
+        args: "".into(),
+    };
+    let queued = |names: &[&str]| Txn {
+        effects: names.iter().map(call).collect(),
+        ..Txn::default()
+    };
+    let at = Point::default();
+    let click = Input::Button {
+        at,
+        down: false,
+        mods: Mods::default(),
+    };
+    let key = Input::Key {
+        key: Key::Enter,
+        down: true,
+        mods: Mods::default(),
+        text: "".into(),
+    };
+    let files = Grants {
+        open_file: true,
+        ..Grants::default()
+    };
+    let edit = queued(&["shell_edit"]);
+    assert!(files.sends_as_person(&click, &edit) && files.sends_as_person(&key, &edit));
+    assert!(!Grants::default().sends_as_person(&click, &edit));
+    // The pointer passing over, or the focus coming, is no press.
+    assert!(!files.sends_as_person(&Input::PointerMove(at), &edit));
+    assert!(!files.sends_as_person(&Input::FocusIn, &edit));
+    for names in [
+        &["fs_trash"][..],
+        &["shell_line"],
+        &["shell_edit", "fs_trash"],
+        &[],
+    ] {
+        assert!(!files.sends_as_person(&click, &queued(names)), "{names:?}");
+    }
 }
 
 /// The model manager's list is granted as the System monitor's sample is: to

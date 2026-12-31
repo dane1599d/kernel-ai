@@ -183,20 +183,20 @@ At approval, sessions 1-3 start, while P2 and P3 lanes are still running. Sessio
 
 ### 3.5 The v0.1 checklist
 
-v0.1 is tagged when all of these hold, and not before:
+Written for v0.1.0. Since 2026-12-30 it is v0.2.0's checklist: the one release from main that replaces the v0.1.0 cut ([row](../decisions/rows/2026-12-30-one-release-from-main.md)). It is tagged when all of these hold, and not before:
 
 - Section 1's exit criteria pass on the tag's commit, under KVM and TCG.
-- P1, P2 and P3 are closed, and M10a's exit test passes (it does: mix C, #797, after mix A stopped showing a gain).
+- P1, P2 and P3 are closed, and M10a's exit test passes (it did on 2026-11-11: mix C, #797, after mix A stopped showing a gain; the recording is out of date and has to be made again).
 - A/B slots with rollback and offline updates from an update disk work (lane U, from P2).
 - The built-ins are signed packages; `install` reaches the image and a local mirror.
 - ADR 0009's D1-D8 are in place: the licence you chose, `NOTICES.txt` byte-identical in the image and the release, the source tarball rebuilding offline, the DCO job, both names kept ("Kernel AI" and "Kai"; counsel's clearance search is waived for v0.1.0, D8's amendment of 2026-11-18).
-- The release is signed by your root: for v0.1.0, with the interim key files on your Mac (`root-ceremony.md`, "Interim: key files"); the YubiKeys come later as root v2.
+- The release is signed by your root, with the interim key files (`root-ceremony.md`, "Interim: key files"); the YubiKeys come later as root v2.
 - `release/seq` is bumped in the release PR, above the last release's: `release.yml`'s `seq` job refuses a tag otherwise (ADR 0008 §2, decided 2026-10-27).
 - Fluency at least 47/50 and actbench pass on the tag's model input.
 
-**Scope (the founder, 2026-11-18):** v0.1 stays as cut on `release/v0.1` (main at af39da0a plus the v0.1 fixes), with the interim release signing and the founder's rc.1 VirtualBox fixes ported in. Kai Desk and the internet pieces of P5 ship in v0.2, not v0.1. `v0.1.0-rc.1` was tagged at 5aee75f8 and published on 2026-11-14.
+**Scope (the founder, 2026-12-30: "Yes, today's version"):** v0.2.0 is main, with Kai Desk and the pieces of P5 that are on it, and without P6. `release/v0.1` stays as it was cut (main at af39da0a plus the v0.1 fixes) and gets no more ports. `v0.1.0-rc.1` was tagged at 5aee75f8 and published on 2026-11-14.
 
-Where each item stands on 2026-11-18 (first written 2026-11-04, task 19). "Done" is on `release/v0.1`; "missing" names the PR or the work still to come; "yours" waits on the founder.
+Where each item stood for v0.1.0 on 2026-11-18 (first written 2026-11-04, task 19), with the last rows brought up to 2026-12-30; `cargo xtask release check` says it for a commit of today. "Done" is on `release/v0.1`; "missing" names the PR or the work still to come; "yours" waits on the founder.
 
 | Item | Status | Where, and what is left |
 |---|---|---|
@@ -205,12 +205,12 @@ Where each item stands on 2026-11-18 (first written 2026-11-04, task 19). "Done"
 | A/B slots, rollback, offline updates | Done | Lane U, P2: `slot-ab`, `slot-probation`, `update-disk`, `update-tampered` and `update-rollback` |
 | Built-ins as signed packages; `install` from the image and a mirror | Done | `pkg-image` and `pkg-image-tampered` (task 1), `pkg-install` and its five tamper cases (task 2), `desk-catalog` (task 3) |
 | ADR 0009 D1-D8 | Missing | Done: MPL-2.0 with the DCO (founder, 2026-10-27), `NOTICES.txt` byte-identical in the image and the release, the offline source rebuild (S09-1), the `dco` job (task 16). The names are kept: "Kernel AI" with this plan's approval on 2026-10-27, and "Kai" on 2026-11-07 (#745), when the founder accepted the risk of the registered KAI marks for AI assistants that a first-pass trademark check found on 2026-11-06 (it found no exact "Kernel AI" mark). Counsel's clearance search is waived for v0.1.0 (the founder, 2026-11-18; D8's amendment). It comes before any filing |
-| The release signed by your root | Yours | For v0.1.0, the interim key files (#863, #889, #902 on main; ported to `release/v0.1`): your key setup on the Mac (`docs/release/root-ceremony.md`, "Interim: key files"), then two signing rounds in the rc.2 release PR, which sign the `models` role and the built-in apps' packages. The YubiKey root ceremony and `kernel-ai-updates` come later, as root v2 |
-| `release/seq` above the last release's | Missing | `v0.1.0-rc.1` shipped with 1. The rc.2 release PR bumps it to 2, and the final's above that; the `seq` job refuses a tag that does not |
-| Fluency at least 47/50 and actbench on the tag's input | Missing | Fluency 48/50 on task 14's input (run 41647096587). Both re-run on `release/v0.1` once the ports land (lane R), with task 15's per-app actbench tasks |
+| The release signed by your root | Yours | The interim key files (#863, #889, #902): your key setup (`docs/release/root-ceremony.md`, "Interim: key files"), then two signing rounds in the release PR, which sign the `models` role and the built-in apps' packages. The YubiKey root ceremony and `kernel-ai-updates` come later, as root v2 |
+| `release/seq` above the last release's | Missing | `v0.1.0-rc.1` shipped with 1. The release PR bumps it to 2; the `seq` job refuses a tag that does not |
+| Fluency at least 47/50 and actbench on the tag's input | Missing | Fluency 47/50 on main at 03c2db7c (run 52840397851), the input the release keeps. actbench, with task 15's per-app tasks, runs on the same input |
 | The release image tried by hand | Done in CI | Not a checklist line above, but the README's "try it" depends on it. On main: the release image carries its own `kai-data` as partition 5 (#603), and a person types `models import` (#608). `release.yml`'s `release-boot` job (#614) boots the release's bytes plus a test-root `models` role naming qwen3-0.6b, with no second disk, follows the first start's recovery install and restart, and imports it; it passed on #614's Release run. **Task 18 gates rc.1 here too**: the shipping image has no `models` role until your founder-signed one, so a real release cannot import a model until then (decisions, 2026-11-03). Nobody has booted a release asset outside CI |
 
-**Left for rc.2 and the tag:** the founder's key setup (interim key files), then the rc.2 release PR (`release/keys/*.pub`, two signing rounds, `release/seq` 2), and fluency and actbench re-run on `release/v0.1`. Counsel's clearance search is waived for v0.1.0 (D8's amendment, 2026-11-18).
+**Left for v0.2.0:** the founder's key setup (interim key files), then the release PR (`release/keys/*.pub`, two signing rounds, `release/seq` 2, the version), actbench, and M10a's new recording. Counsel's clearance search is waived for v0.1.0 only (D8's amendment, 2026-11-18); for v0.2.0 the founder has not said.
 
 ### 3.6 What v0.1 does not wait for
 
@@ -230,7 +230,7 @@ No ADR settles these. Each is small and can change in review.
 5. **Index text is data.** The catalogue draws a package's summary (at most 80 bytes) and its action names as text in the panel's data style; they never reach the model as instructions and never change a tier (ADR 0011 §10, ADR 0010 question 3).
 6. **`cc`'s compiler runs without wasmi's strict limits.** S12-1 found `cc.wasm` has 2,538 active data segments, over the strict limit of 1,000. Only the SHA-pinned `cc.wasm` runs that way; session code keeps strict limits.
 7. **Per-app cases use the mock model.** Keyed by request, like P2's and P3's, so they run on every PR. The real model is measured by task 15's fluency and actbench runs.
-8. **Tags.** `v0.1.0-rc.N` until section 3.5 holds, then `v0.1.0`. The workspace version is `0.1.0-dev` from task 16a (ADR 0009 D7); updates order by `release_seq`, never by SemVer.
+8. **Tags.** `v0.1.0-rc.N` until section 3.5 holds, then `v0.2.0` ([row](../decisions/rows/2026-12-30-one-release-from-main.md)). The workspace version is `0.1.0-dev` from task 16a (ADR 0009 D7); updates order by `release_seq`, never by SemVer.
 9. **The assistant is Kai** (founder, 2026-10-27). The project and the OS stay "Kernel AI", the way a company names its model apart from itself. The name shows where the assistant speaks or is spoken of: ask cards, the prompt, the docs, and the model's self-introduction. Giving the model the name in its system prompt is a model-input change, so it is its own small PR in the model lane and passes the fluency gate (fluency at least 90%, as for any change to model input); the docs and UI strings follow in the PRs that touch them. The pre-v0.1 trademark search covers "Kai" as well as "Kernel AI".
 
 ## 5. Spikes
@@ -325,4 +325,4 @@ Section 1's exit cases against `main` on 2026-11-04. "On main" means the case is
 | `c-build` | On main | `cc build hello` installs from `local` and runs; `undo` goes back a generation, and the next build is 0.0.2 |
 | `release-dry` | Done, with a gap | Run 40627897825. The update disk carries xtask's own slot image; the signed release repository (interim key files) closes it |
 
-**Gaps to close before the tag:** none among the exit cases. They run again on `release/v0.1` under KVM and TCG before rc.2 (lane R, 2026-11-18). Section 3.5 lists what is left: the founder's key setup and the rc.2 release PR, then fluency and actbench on `release/v0.1`.
+**Gaps to close before the tag:** none among the exit cases. They run again at v0.2.0's commit, under KVM and TCG. Section 3.5 lists what is left.

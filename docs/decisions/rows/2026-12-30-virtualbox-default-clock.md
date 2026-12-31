@@ -1,5 +1,5 @@
 needed-by: The first release from main (a person who starts the image in VirtualBox)
-decision: With no `clock=` or `hz=` word, a boot in VirtualBox takes the TSC as its clock and ticks at 250 Hz, as `cargo xtask vbox` asked for by name
+decision: With no `clock=` or `hz=` word, a boot in VirtualBox ticks at 250 Hz and, with the paravirtualization interface set to Minimal, takes the TSC as its clock, as `cargo xtask vbox` asked for by name
 ---
 The release image has no command line, so under VirtualBox it kept the HPET at 1 kHz. It now gets the setting `cargo xtask vbox` has asked for since 2026-10-20, the one the owner's VirtualBox machine has really run on. `cpufeat::clock::choose` and `tick_hz` decide it, and count a machine as VirtualBox when its ACPI tables say `VBOX` or its CPUID signature is `VBoxVBoxVBox`.
 

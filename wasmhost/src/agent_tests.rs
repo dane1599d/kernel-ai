@@ -24,6 +24,7 @@ const LIMITS: Limits = Limits {
 const AGENT: Grants = Grants {
     settings: false,
     shell_line: false,
+    open_file: false,
     system: false,
     models: false,
     edit: false,

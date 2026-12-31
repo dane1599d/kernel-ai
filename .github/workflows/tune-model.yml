@@ -30,8 +30,8 @@ on:
         description: demo, record, latency, latency-agents, bench or bench-ab
         default: demo
       mix:
-        description: The workload mix a record is made on (A, or C, the bigger build)
-        default: A
+        description: The workload mix a record is made on (C, as the committed one, or A, the smaller build)
+        default: C
 
 permissions:
   contents: read

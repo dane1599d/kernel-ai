@@ -1,0 +1,4 @@
+needed-by: The first full release (the founder, 2026-12-30)
+decision: There is one release, v0.2.0, made from main; it replaces the v0.1.0 cut. The founder's words: "Yes, today's version"
+---
+v0.1.0 was to come from `release/v0.1`, a cut of main from November with fixes ported to it, and main's desktop and network pieces were to wait for v0.2 (the scope of 2026-11-18 in the P4 plan, section 3.5). Now main itself is the release. **What changes:** v0.1.0 is not tagged. `release/v0.1` stays as it is, gets no more ports and is not deleted; `v0.1.0-rc.1` stays published. The checklist of section 3.5 holds for v0.2.0, on its own commit. **P6** was planned for v0.2 and is not in it; its plan (#1268) is not approved. **Not decided by this:** the clearance search is waived for v0.1.0 only (ADR 0009 D8, amended 2026-11-18), and the tag is still held for a fresh M10a recording (row `2026-11-10-hold-the-tag-for-m10`).
