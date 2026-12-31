@@ -67,6 +67,11 @@ pub fn target() -> Option<(Ipv4Addr, u16, &'static str)> {
 /// tokenizer's sort. The pages come from llm's own quota, so they are added to it.
 const LOCAL_STACK_PAGES: u64 = 64;
 
+/// More pages for an `llm` with no model in an unoptimised build, as the boot
+/// cases use: its program alone takes about 840 of the 1,024, and agents' asks
+/// need nearly all the rest. A release's program is less than half that size.
+const UNOPTIMISED_PAGES: u64 = if cfg!(debug_assertions) { 128 } else { 0 };
+
 /// The plan line for the `llm` service. With a model loaded, or reserved and
 /// waiting for the model store to fill it (P2 task 10), it also gets
 /// `cap::MODEL`, `cap::THREADS`, and pages for a pool of workers (L6) and for the
@@ -88,7 +93,7 @@ pub fn plan_line() -> String {
         ),
         false => format!(
             "llm caps=serve+net netdest=llm burst_ms=10000 pages={}",
-            crate::model::HOLDER_PAGES
+            crate::model::HOLDER_PAGES + UNOPTIMISED_PAGES
         ),
     };
     let mut passed = String::new();
