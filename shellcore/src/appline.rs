@@ -52,16 +52,16 @@ const ASKS: &str = "it asks first: ask in the console (Ctrl+Alt+F12), which show
 /// which `user`'s `shell` checks at compile time).
 pub const MAX_ANSWER: usize = 2038;
 
-/// The line of `shell_line({line: "..."})`.
-fn line_of(args: &str) -> Result<String, String> {
-    let ty = Ty::Record(vec![(String::from("line"), Ty::String)]);
+/// The one text `field` of `effect`'s arguments: `shell_line({line: "..."})`.
+pub(crate) fn only_text(effect: &str, field: &str, args: &str) -> Result<String, String> {
+    let ty = Ty::Record(vec![(String::from(field), Ty::String)]);
     match wave::parse(args, &ty) {
         Ok(Val::Record(fields)) => match fields.as_slice() {
-            [Val::String(line)] => Ok(line.clone()),
-            _ => Err(String::from("shell_line takes {line}")),
+            [Val::String(text)] => Ok(text.clone()),
+            _ => Err(format!("{effect} takes {{{field}}}")),
         },
-        Ok(_) => Err(String::from("shell_line takes {line}")),
-        Err(why) => Err(format!("shell_line's arguments: {why}")),
+        Ok(_) => Err(format!("{effect} takes {{{field}}}")),
+        Err(why) => Err(format!("{effect}'s arguments: {why}")),
     }
 }
 
@@ -100,7 +100,7 @@ impl Shell {
         if app != TERMINAL_APP {
             return Err(format!("{app} may not run shell lines"));
         }
-        let line = line_of(args)?;
+        let line = only_text(SHELL_LINE, "line", args)?;
         self.host.audit(&format!("{app} ran the line {line:?}"));
         Ok(one_line(&self.eval_app(app, &line).to_wire()))
     }

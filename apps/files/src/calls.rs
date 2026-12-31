@@ -68,6 +68,14 @@ pub fn restore(path: &str) -> Option<Call> {
     one("fs_restore", path)
 }
 
+/// The effect that has the OS show a file in the Editor.
+pub const EDIT: &str = "shell_edit";
+
+/// `shell_edit`: the file in the Editor, for a person's own key or click only.
+pub fn edit(path: &str) -> Option<Call> {
+    one(EDIT, path)
+}
+
 /// `fs_move`: moves or renames.
 pub fn mv(from: &str, to: &str) -> Option<Call> {
     if !path_ok(from) || !path_ok(to) {

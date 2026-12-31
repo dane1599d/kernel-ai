@@ -2,8 +2,12 @@
 //! undo and the log never holds the text; only the editor may use it; a write
 //! needs a person; and no script can reach it.
 
+use super::appline::quote;
 use super::*;
-use crate::door::{DOOR_APP, MAX_BYTES};
+use crate::door::{DOOR_APP, MAX_BYTES, not_opened};
+use crate::ui::UiCall;
+use alloc::boxed::Box;
+use kabi::live::FILES_APP;
 use llmproto::script::Answer;
 
 const PATH: &str = "/home/user/todo.txt";
@@ -207,4 +211,120 @@ fn no_script_can_reach_the_door() {
         );
     }
     assert_eq!(host.files.borrow()["todo.txt"], "old text\n");
+}
+
+/// What `app` is told of its `shell_edit` for `path`, with `front`'s window in
+/// front (then the window list `later`, if any) and `answer` the editor's result; and
+/// whether the editor was asked and whether it was raised.
+fn edit(
+    (host, shell): &mut (Rc<FakeHost>, Shell),
+    (app, user, front): (&str, bool, &'static str),
+    later: Option<&'static str>,
+    path: &str,
+    answer: &str,
+) -> (Result<String, String>, bool, bool) {
+    let read = Cell::new(false);
+    *host.ui_answer.borrow_mut() = Some(Box::new(move |call: &UiCall| match call {
+        UiCall::Windows if let Some(list) = later.filter(|_| read.replace(true)) => Ok(list.into()),
+        UiCall::Windows => Ok(format!("w3\t{front}\tFront\t1\nw2\tfiles-window\tFiles\t0")),
+        _ => Ok(String::from("focused w4 w3")),
+    }));
+    let reply = format!("kai-reply 1\nresult {answer}\n");
+    host.app_replies.borrow_mut().push_back(reply);
+    let args = quote(&format!("{{path: {}}}", quote(path)));
+    let line = format!("effect 1 call({{name: \"shell_edit\", args: {args}}})");
+    let told = shell.run_effects_from(app, &line, user).remove(0).outcome;
+    let raised =
+        |call: &UiCall| matches!(call, UiCall::Open { app, person: true, .. } if app == DOOR_APP);
+    let raised = host.ui_calls.borrow().iter().any(raised);
+    (told, !host.app_requests.borrow().is_empty(), raised)
+}
+
+const PERSON: (&str, bool, &str) = (FILES_APP, true, FILES_APP);
+
+#[test]
+fn a_persons_open_in_files_has_the_editor_show_the_file_and_raises_it() {
+    let mut os = setup();
+    let (told, asked, raised) = edit(&mut os, PERSON, None, "todo.txt", "ok(\"Opening it.\")");
+    assert_eq!((told.as_deref(), asked, raised), (Ok("opened"), true, true));
+    let request = "kai-call 1\nfunc app:editor/actions@1.0.0#open-file\nargs {path: \"/home/user/todo.txt\"}\n";
+    let asked = [(String::from(DOOR_APP), String::from(request))];
+    assert_eq!(*os.0.app_requests.borrow(), asked);
+    // The name is the plan's own.
+    let planned = |line: &&str| line.split(' ').next() == Some(FILES_APP);
+    assert!(kabi::plan::system::APPS.iter().any(planned));
+}
+
+#[test]
+fn only_a_persons_press_in_the_files_window_in_front_opens_a_file() {
+    for who in [
+        // The AI's press, a script's, or Files on its own.
+        (FILES_APP, false, FILES_APP),
+        ("files", true, "files"),
+        ("terminal-window", true, "terminal-window"),
+        (DOOR_APP, true, DOOR_APP),
+        // The person went on to Notes while the press waited.
+        (FILES_APP, true, "notes-window"),
+    ] {
+        let (told, asked, raised) = edit(&mut setup(), who, None, "todo.txt", "ok(\"\")");
+        assert!(told.unwrap_err().starts_with("shell_edit "), "{who:?}");
+        assert!(!asked && !raised, "{who:?}");
+    }
+    // Where the focus is once the editor has the file.
+    let behind = Err(String::from("The file is open in the Editor"));
+    let opened = Ok(String::from("opened"));
+    for (later, says, raises) in [
+        // The editor's own new window, which took no focus; then Notes.
+        ("w4\teditor\tE\t0\nw2\tfiles-window\tF\t1", &opened, true),
+        ("w3\tnotes\tN\t1\nw2\tfiles-window\tF\t0", &behind, false),
+        // Files closed.
+        ("w3\tnotes\tN\t1", &opened, false),
+    ] {
+        let got = edit(&mut setup(), PERSON, Some(later), "todo.txt", "ok(\"\")");
+        assert_eq!(got, (says.clone(), true, raises), "{later}");
+    }
+}
+
+#[test]
+fn a_file_the_editor_cannot_show_is_one_sentence_and_raises_nothing() {
+    let ok = "ok(\"Opening it.\")";
+    for (path, answer, says, asks) in [
+        ("../todo.txt", ok, "does not take that name", false),
+        ("/home/user/todo.txt", ok, "does not take that name", false),
+        ("docs//todo.txt", ok, "does not take that name", false),
+        ("my todo.txt", ok, "does not take that name", false),
+        ("none.txt", ok, "it is not there any more", false),
+        (
+            "todo.txt",
+            "err(\"there are edits not saved\")",
+            "The Editor says: there are edits not saved",
+            true,
+        ),
+        ("todo.txt", "", "the Editor did not answer", true),
+    ] {
+        let (told, asked, raised) = edit(&mut setup(), PERSON, None, path, answer);
+        let told = told.unwrap_err();
+        assert!(told.contains(says), "{path}: {told}");
+        assert_eq!((asked, raised), (asks, false), "{path}");
+    }
+    let mut os = setup();
+    *os.0.withheld_disk.borrow_mut() = Some("kai-withheld 1\neditor fs_read\n".into());
+    let (told, asked, _) = edit(&mut os, PERSON, None, "todo.txt", ok);
+    assert!(told.unwrap_err().contains("the Editor cannot read it") && !asked);
+    let mut os = setup();
+    let refused = supervise::appcall::no_memory(DOOR_APP).replacen("err ", "", 1);
+    os.0.app_errors.borrow_mut().push_back(refused);
+    let (told, _, raised) = edit(&mut os, PERSON, None, "todo.txt", ok);
+    assert!(told.unwrap_err().contains("Not enough memory") && !raised);
+    // The file service's own words, which the fake host does not say.
+    for (why, says) in [
+        ("fs_read: the file is not text", "it is not text"),
+        (
+            "fs_read: the file is over 256 KiB, which the editor opens",
+            "it is too big for the Editor",
+        ),
+        ("fs_read: IsDir", "the Editor cannot read it"),
+    ] {
+        assert_eq!(not_opened(why), format!("Not opened: {says}"));
+    }
 }

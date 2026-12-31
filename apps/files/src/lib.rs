@@ -1,7 +1,8 @@
 //! The Files app's model (P4 task 5): the folder it shows, what is selected, the
 //! preview, the name field, and what it asks the OS for. It never touches a
 //! file: it queues `fs_list`, `fs_read`, `fs_move`, `fs_trash` and `fs_restore`
-//! as effects ([`calls`]) and learns what happened from their results ([`Files::done`]),
+//! as effects, and `shell_edit` to have the Editor show a file ([`calls`]), and
+//! learns what happened from their results ([`Files::done`]),
 //! so the tiers, the log and `undo` are the OS's. Everything a result holds is
 //! the user's content, so names are checked ([`names`]) and text is tamed before
 //! the window shows it.
@@ -91,6 +92,7 @@ enum Pending {
     Move { to: String, nav: u32 },
     Trash { path: String, nav: u32 },
     Restore { path: String, nav: u32 },
+    Edit,
 }
 
 pub struct Files {
@@ -221,9 +223,9 @@ impl Files {
         &self.status
     }
 
-    /// Whether answers are still to come.
+    /// Whether answers that change what the window shows are still to come.
     pub fn busy(&self) -> bool {
-        !self.pending.is_empty()
+        !self.pending.iter().all(|(_, p)| matches!(p, Pending::Edit))
     }
 
     /// Whether Restore has something to bring back.
@@ -304,14 +306,17 @@ impl Files {
         self.list(os, &above, came_from);
     }
 
-    /// Opens the selected folder; a file is already shown.
+    /// Opens the selected folder here, or the selected file in the Editor.
     pub fn open_selected(&mut self, os: &mut dyn Os) {
-        let (Some(name), Some(Kind::Dir)) = (self.selected.clone(), self.selected_kind()) else {
+        let (Some(name), Some(kind)) = (self.selected.clone(), self.selected_kind()) else {
             return;
         };
-        match join(&self.dir, &name) {
-            Some(path) => self.list(os, &path, Then::Nothing),
-            None => self.fail("That path is too long to open."),
+        match (join(&self.dir, &name), kind) {
+            (Some(path), Kind::Dir) => self.list(os, &path, Then::Nothing),
+            (Some(path), Kind::File) => {
+                self.ask(os, calls::edit(&path), Pending::Edit);
+            }
+            (None, _) => self.fail("That path is too long to open."),
         }
     }
 
@@ -535,7 +540,14 @@ impl Files {
                 self.relist_unless_listed_since(os, nav, select);
                 true
             }
-            (Pending::Move { .. } | Pending::Trash { .. } | Pending::Restore { .. }, Err(why)) => {
+            (Pending::Edit, Ok(_)) => {
+                self.status = Status::Ready;
+                true
+            }
+            // The AI pressed Open, or the person has gone on to another window:
+            // the window stays as it is.
+            (Pending::Edit, Err(why)) if why.starts_with(calls::EDIT) => false,
+            (_, Err(why)) => {
                 self.fail(&why);
                 true
             }

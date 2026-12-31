@@ -10,6 +10,9 @@
 //! name runs without it.
 
 use alloc::vec::Vec;
+use kabi::live::SHELL_EDIT;
+use livecore::txn::{Effect, Txn};
+use uikit::input::Input;
 
 /// The granted interfaces a version may import.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -20,6 +23,9 @@ pub struct Grants {
     /// user's (`effects put user`): the Terminal's `shell_line`. Not an import,
     /// so nothing links on it; comphost reads it from the shown instance.
     pub shell_line: bool,
+    /// Its [`SHELL_EDIT`] that a person's key or click caused goes to the shell
+    /// as the user's: Open on a file in the Files app, and nothing else of its.
+    pub open_file: bool,
     /// May import `kai:system/system` (the System monitor only).
     pub system: bool,
     /// May import `kai:models/models` (the model manager's window only).
@@ -35,6 +41,17 @@ pub struct Grants {
     /// it may import `kai:agent/model` and `kai:agent/memory`, and of the rest
     /// only `kai:app/log`, `clock` and `effects` (`crate::agent`).
     pub agent: bool,
+}
+
+impl Grants {
+    /// Whether what `input` made the app queue (`txn`) goes to the shell as the
+    /// user's. For `open_file` that is a key or a button, not the pointer passing
+    /// over, and the one call alone: a batch that holds more is the app's own.
+    pub fn sends_as_person(&self, input: &Input, txn: &Txn) -> bool {
+        let pressed = matches!(input, Input::Key { .. } | Input::Button { .. });
+        let edit = matches!(&txn.effects[..], [Effect::Call { name, .. }] if name == SHELL_EDIT);
+        self.shell_line || (self.open_file && pressed && edit)
+    }
 }
 
 /// The artifacts the host fetched under a boot label: the signed image's own

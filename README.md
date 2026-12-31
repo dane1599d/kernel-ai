@@ -117,7 +117,7 @@ Start, type `update` and answer Run on the card that names the release; if no ca
 ### What does not work, or was never tested
 
 - **Real PCs** do not work: there is no installer and no driver for a real network card. USB sticks do not work either. Also missing: web browser, mail, office apps, sound, clipboard, keyboard layouts other than US, a login, disk encryption, search by meaning.
-- **`install`** works only for an app Kai just wrote; there is no app store. Lasting goals for Kai do not work. Files shows a text file but cannot open it in the Editor.
+- **`install`** works only for an app Kai just wrote; there is no app store. Lasting goals for Kai do not work.
 - **Tests** start this image in QEMU with KVM on Linux, import a smaller model (Qwen3-0.6B), ask it a question and restart. Once a week a second test downloads that model from Hugging Face instead. The default model was downloaded this way too, in runs started by hand on GitHub's runners, and answered; otherwise it is scored outside the virtual machine. An update from a disk is tested in QEMU on a small test disk, not on this image. Web pages come from a test server. Never tried: importing the default model from a disk, a Mac, the image or an update in VirtualBox, a real power cut during an update.
 
 ### Build and test it from source

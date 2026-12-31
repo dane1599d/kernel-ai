@@ -69,7 +69,7 @@ struct SysEnv {
     /// at the first restore, which names the app.
     disk: Option<disk::Disk>,
     /// What the app may import beyond `kai:app` and `kai:ui`: `settings`,
-    /// `shell_line`, `system` and `models` from the plan line's name for it (the kernel's),
+    /// `shell_line`, `open_file`, `system` and `models` from the plan line's name (the kernel's),
     /// `edit` if the kernel gave this process an `Edit` handle; never from its
     /// package.
     grants: wasmhost::Grants,
@@ -226,6 +226,7 @@ fn main() -> i32 {
     // The plan line's name is the grant: `desktop` and the shell check it too.
     env.grants.settings = name == kai_settings::SETTINGS_APP;
     env.grants.shell_line = name == TERMINAL_APP;
+    env.grants.open_file = name == kabi::live::FILES_APP;
     env.grants.files = name == EDITOR_APP;
     if let (true, Some(ui)) = (env.grants.settings, windows.as_mut()) {
         ui.carry(kai_settings::Channel::Settings);
